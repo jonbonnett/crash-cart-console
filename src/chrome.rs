@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::macmenu::{Action, MenuState};
+use crate::native;
 use crate::theme::{
     default_button, hud_frame, hud_key, hud_key_hi, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
 };
@@ -114,9 +115,9 @@ pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             p.circle_stroke(ctr, 2.2, s);
         }
         Icon::More => {
-            p.circle_stroke(ctr, 8.0, s);
+            // A plain ellipsis, like the system's More button (no circle around it).
             for i in -1..=1 {
-                p.circle_filled(ctr + Vec2::new(i as f32 * 3.6, 0.0), 1.2, c);
+                p.circle_filled(ctr + Vec2::new(i as f32 * 5.0, 0.0), 1.7, c);
             }
         }
         Icon::Display => {
@@ -143,9 +144,16 @@ pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
     }
 }
 
-/// A borderless toolbar button showing an icon, with a help tag.
-fn icon_button(ui: &mut egui::Ui, icon: Icon, help: &str, on: bool, enabled: bool) -> egui::Response {
+/// Name a control we draw ourselves, so VoiceOver can read it.
+fn name_for_voiceover(resp: &egui::Response, kind: egui::WidgetType, name: &str) {
+    let enabled = resp.enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(kind, enabled, name));
+}
+
+/// A borderless toolbar button showing an icon, with a help tag. `name` is what VoiceOver says.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, name: &str, help: &str, on: bool, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    name_for_voiceover(&resp, egui::WidgetType::Button, name);
     let p = ui.painter();
     if enabled && (resp.hovered() || on) {
         p.rect_filled(rect, Rounding::same(6.0), if resp.is_pointer_button_down_on() { hud_key_hi() } else { hud_key() });
@@ -153,7 +161,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, help: &str, on: bool, enabled: boo
     let c = if !enabled {
         Color32::from_white_alpha(70)
     } else if on {
-        Color32::from_rgb(64, 156, 255)
+        accent()
     } else {
         hud_text()
     };
@@ -167,23 +175,25 @@ fn text_button(ui: &mut egui::Ui, label: &str, help: &str, enabled: bool) -> egu
         .on_hover_text(help)
 }
 
-/// A macOS segmented control.
-fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+/// A macOS segmented control. `dark` picks the dark look (dark mode, or a HUD panel).
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], dark: bool) -> bool {
     let mut changed = false;
-    let dark = crate::theme::is_dark();
     let track = if dark { Color32::from_rgb(44, 44, 46) } else { Color32::from_rgb(222, 222, 222) };
     let sel = if dark { Color32::from_rgb(92, 92, 95) } else { Color32::WHITE };
+    let fg = if dark { hud_text() } else { text() };
     egui::Frame::none().fill(track).rounding(Rounding::same(7.0)).inner_margin(egui::Margin::same(2.0)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (v, label) in options {
                 let on = *value == *v;
-                let b = egui::Button::new(RichText::new(*label).size(12.0).color(text()))
+                let b = egui::Button::new(RichText::new(*label).size(12.0).color(fg))
                     .fill(if on { sel } else { Color32::TRANSPARENT })
                     .stroke(if on && !dark { Stroke::new(0.5_f32, Color32::from_black_alpha(25)) } else { Stroke::NONE })
                     .rounding(Rounding::same(5.0))
-                    .min_size(Vec2::new(64.0, 20.0));
-                if ui.add(b).clicked() && !on {
+                    .min_size(Vec2::new(if dark { 52.0 } else { 64.0 }, 20.0));
+                let resp = ui.add(b);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
+                if resp.clicked() && !on {
                     *value = *v;
                     changed = true;
                 }
@@ -191,6 +201,59 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(
         });
     });
     changed
+}
+
+/// A Mac checkbox: a small rounded square, filled with the accent colour and a white tick
+/// when on, with its label on the trailing side.
+fn checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let enabled = ui.is_enabled();
+    let dark = ui.visuals().dark_mode;
+    let text_color = ui.visuals().text_color();
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
+    let size = Vec2::new(14.0 + 6.0 + galley.size().x, 22.0_f32.max(galley.size().y));
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let checked = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label));
+    let p = ui.painter();
+    let fade = if enabled { 1.0 } else { 0.45 };
+    let bx = Rect::from_center_size(Pos2::new(rect.min.x + 7.0, rect.center().y), Vec2::splat(14.0));
+    if checked {
+        p.rect_filled(bx, Rounding::same(3.5), accent().gamma_multiply(fade));
+        let pts = vec![bx.min + Vec2::new(3.5, 7.2), bx.min + Vec2::new(6.0, 9.8), bx.min + Vec2::new(10.5, 4.2)];
+        p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, Color32::WHITE.gamma_multiply(fade))));
+    } else {
+        let (fill, border) = if dark {
+            (Color32::from_rgb(58, 58, 61), Color32::from_rgb(98, 98, 102))
+        } else {
+            (Color32::WHITE, Color32::from_black_alpha(60))
+        };
+        let hover = enabled && resp.hovered();
+        p.rect_filled(bx, Rounding::same(3.5), if hover { fill.gamma_multiply(1.4) } else { fill }.gamma_multiply(fade));
+        p.rect_stroke(bx, Rounding::same(3.5), Stroke::new(0.75_f32, border.gamma_multiply(fade)));
+    }
+    let gpos = Pos2::new(bx.max.x + 6.0, rect.center().y - galley.size().y / 2.0);
+    p.galley(gpos, galley, text_color.gamma_multiply(fade));
+    resp
+}
+
+/// A small arrow on top of a popover, pointing up at the toolbar button that opened it.
+fn popover_arrow(ctx: &egui::Context, layer: egui::LayerId, panel: Rect, button: Rect) {
+    let x = button.center().x.clamp(panel.min.x + 16.0, panel.max.x - 16.0);
+    let y = panel.min.y;
+    let p = ctx.layer_painter(layer);
+    p.add(egui::Shape::convex_polygon(
+        vec![Pos2::new(x - 9.0, y + 0.5), Pos2::new(x, y - 8.0), Pos2::new(x + 9.0, y + 0.5)],
+        crate::theme::hud_fill(),
+        Stroke::NONE,
+    ));
+    let edge = Stroke::new(1.0_f32, crate::theme::hud_stroke());
+    p.line_segment([Pos2::new(x - 9.0, y), Pos2::new(x, y - 8.5)], edge);
+    p.line_segment([Pos2::new(x, y - 8.5), Pos2::new(x + 9.0, y)], edge);
 }
 
 /// One row of a Settings form: the label right-aligned in its column, the controls beside it.
@@ -223,6 +286,23 @@ pub(super) enum SettingsTab {
     General,
     Picture,
     Advanced,
+}
+
+impl SettingsTab {
+    fn name(self) -> &'static str {
+        match self {
+            SettingsTab::General => "general",
+            SettingsTab::Picture => "picture",
+            SettingsTab::Advanced => "advanced",
+        }
+    }
+    pub(super) fn from_name(n: &str) -> Self {
+        match n {
+            "picture" => SettingsTab::Picture,
+            "advanced" => SettingsTab::Advanced,
+            _ => SettingsTab::General,
+        }
+    }
 }
 
 impl Console {
@@ -303,12 +383,40 @@ impl Console {
         }
     }
 
+    /// Remember the Settings choices (and the last pane shown) for next time, whenever one
+    /// changes.
+    pub(super) fn save_prefs(&mut self) {
+        if self.screenshot.is_some() {
+            return;
+        }
+        let now = format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.repeat_key, self.repeat_every, self.mouse_hz, self.sensitivity, self.lefty, self.settings_tab.name()
+        );
+        if now == self.saved_prefs {
+            return;
+        }
+        if !self.saved_prefs.is_empty() {
+            files::save("one_tap_key", self.repeat_key);
+            files::save("one_tap_every", self.repeat_every);
+            files::save("mouse_hz", self.mouse_hz);
+            files::save("tracking_speed", self.sensitivity);
+            files::save("swap_buttons", self.lefty);
+            files::save("settings_pane", self.settings_tab.name());
+        }
+        self.saved_prefs = now;
+    }
+
     pub(super) fn menu_state(&self) -> MenuState {
         MenuState {
             connected: self.connected(),
             fit: self.zoom == Zoom::Fit,
             keyboard: self.show_keyboard,
+            fullscreen: self.fullscreen,
             boot_running: self.repeat.is_some(),
+            caps: self.st.leds & proto::LED_CAPS != 0,
+            num: self.st.leds & proto::LED_NUM != 0,
+            scroll: self.st.leds & proto::LED_SCROLL != 0,
         }
     }
 
@@ -361,27 +469,38 @@ impl Console {
                         ui.separator();
                         if let Some((_, _, _, label)) = self.repeat.clone() {
                             let b = egui::Button::new(RichText::new(format!("Tapping {label} — Stop")).size(12.0).color(Color32::WHITE))
-                                .fill(Color32::from_rgb(10, 132, 255))
+                                .fill(accent())
                                 .min_size(Vec2::new(0.0, 24.0));
                             if ui.add(b).on_hover_text("Stop tapping the boot key").clicked() {
                                 self.repeat = None;
                             }
                             ui.separator();
                         }
+                        // The text button gets a group of its own, so it doesn't read as part of
+                        // the symbol buttons beside it.
                         if text_button(ui, "Ctrl-Alt-Del", "Send Control-Alt-Delete to the server", on).clicked() {
                             self.run_action(ctx, Action::CtrlAltDel);
                         }
-                        if icon_button(ui, Icon::Keyboard, "Show or hide the on-screen keyboard", self.show_keyboard, on).clicked() {
+                        ui.separator();
+                        let kb_name = if self.show_keyboard { "Hide Keyboard" } else { "Show Keyboard" };
+                        if icon_button(ui, Icon::Keyboard, kb_name, "Show or hide the on-screen keyboard", self.show_keyboard, on).clicked() {
                             self.run_action(ctx, Action::ToggleKeyboard);
                         }
-                        if icon_button(ui, Icon::Text, "Type text on the server (paste a password or command)", self.show_type, on).clicked() {
+                        let typ = icon_button(ui, Icon::Text, "Type Text on Server", "Type text on the server (paste a password or command)", self.show_type, on);
+                        self.type_button = Some(typ.rect);
+                        if typ.clicked() {
                             if self.show_type {
                                 self.show_type = false;
                             } else {
+                                self.popup = 0;
                                 self.run_action(ctx, Action::TypeText);
                             }
                         }
-                        let boot = icon_button(ui, Icon::Tap, "One-tap key: keep tapping F2, F11, F12 or Del while the server starts", self.repeat.is_some(), on);
+                        let help = format!(
+                            "One-Tap Key: keep tapping {} while the server starts, to open its setup or boot menu",
+                            REPEAT_KEYS[self.repeat_key].0
+                        );
+                        let boot = icon_button(ui, Icon::Tap, "One-Tap Key", &help, self.repeat.is_some(), on);
                         self.boot_popup(ui, &boot);
                         ui.separator();
                         let fit = self.zoom == Zoom::Fit;
@@ -390,7 +509,8 @@ impl Console {
                         } else {
                             (Icon::ActualSize, "Actual size (click to fit the window)")
                         };
-                        if icon_button(ui, icon, help, false, true).clicked() {
+                        let name = if fit { "Actual Size" } else { "Fit to Window" };
+                        if icon_button(ui, icon, name, help, false, true).clicked() {
                             self.run_action(ctx, if fit { Action::ActualSize } else { Action::FitWindow });
                         }
                         let (icon, help) = if self.fullscreen {
@@ -398,14 +518,12 @@ impl Console {
                         } else {
                             (Icon::FullScreen, "Enter full screen (Control-Command-F)")
                         };
-                        if icon_button(ui, icon, help, false, true).clicked() {
+                        let name = if self.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" };
+                        if icon_button(ui, icon, name, help, false, true).clicked() {
                             self.run_action(ctx, Action::ToggleFullScreen);
                         }
-                        ui.separator();
-                        if icon_button(ui, Icon::Gear, "Settings (Command-Comma)", self.show_settings, true).clicked() {
-                            self.show_settings = !self.show_settings;
-                        }
-                        let more = icon_button(ui, Icon::More, "More commands", false, true);
+                        // Settings live in the app menu (Command-Comma), not in the toolbar.
+                        let more = icon_button(ui, Icon::More, "More", "More commands", false, true);
                         self.more_popup(ui, &more);
                     });
                 });
@@ -414,18 +532,19 @@ impl Console {
         self.type_box(ctx, r.response.rect);
     }
 
-    /// A HUD panel hanging under a toolbar button. Closes when clicking elsewhere. Returns
-    /// the panel's rectangle while it's open.
+    /// A HUD popover hanging under a toolbar button, with an arrow pointing at it. Closes when
+    /// clicking elsewhere or pressing Escape. Only one popover shows at a time.
     fn hud_popup(&mut self, ui: &mut egui::Ui, which: u8, button: &egui::Response, width: f32, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
         if button.clicked() {
             self.popup = if self.popup == which { 0 } else { which };
+            self.show_type = false;
         }
         if self.popup != which {
             return;
         }
         let ctx = ui.ctx().clone();
         let r = egui::Area::new(egui::Id::new(("hud-popup", which)))
-            .fixed_pos(Pos2::new(button.rect.center().x - width / 2.0, button.rect.max.y + 10.0))
+            .fixed_pos(Pos2::new(button.rect.center().x - width / 2.0, button.rect.max.y + 12.0))
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
                 hud_style(ui);
@@ -434,59 +553,45 @@ impl Console {
                     add(self, ui);
                 });
             });
+        popover_arrow(&ctx, r.response.layer_id, r.response.rect, button.rect);
         self.popup_rect = Some(r.response.rect);
-        let clicked_outside = ctx.input(|i| i.pointer.any_click())
+        // A pop-up button's menu inside the popover counts as inside.
+        let menu_open = ctx.memory(|m| m.any_popup_open());
+        let clicked_outside = !menu_open
+            && ctx.input(|i| i.pointer.any_click())
             && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !r.response.rect.contains(p) && !button.rect.contains(p));
-        if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if clicked_outside || (!menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
             self.popup = 0;
         }
-    }
-
-    /// A chip that's clearly visible at rest: grey when off, blue when chosen.
-    fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
-        let (fill, color) = if on {
-            (Color32::from_rgb(10, 132, 255), Color32::WHITE)
-        } else {
-            (Color32::from_rgb(72, 72, 76), hud_text())
-        };
-        ui.add(
-            egui::Button::new(RichText::new(label).size(12.0).color(color))
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(20)))
-                .rounding(Rounding::same(6.0))
-                .min_size(Vec2::new(40.0, 24.0)),
-        )
-        .clicked()
     }
 
     fn boot_popup(&mut self, ui: &mut egui::Ui, button: &egui::Response) {
         self.hud_popup(ui, 1, button, 280.0, |this, ui| {
             ui.label(RichText::new("One-Tap Key").strong().color(hud_text()));
             ui.label(RichText::new("Keeps tapping a key while the server starts, to open its setup or boot menu.").size(11.0).color(hud_muted()));
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                for (i, (n, _)) in REPEAT_KEYS.iter().enumerate() {
-                    if Self::chip(ui, n, this.repeat_key == i) {
-                        this.repeat_key = i;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new("Every").size(11.0).color(hud_muted()));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                for (i, (n, _)) in REPEAT_EVERY.iter().enumerate() {
-                    if Self::chip(ui, n, this.repeat_every == i) {
-                        this.repeat_every = i;
-                    }
-                }
-            });
             ui.add_space(6.0);
+            egui::Grid::new("one-tap-grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+                ui.label(RichText::new("Key:").color(hud_muted()));
+                // More than a handful of choices: a pop-up button rather than a row of buttons.
+                egui::ComboBox::from_id_salt("one-tap-key")
+                    .width(90.0)
+                    .selected_text(REPEAT_KEYS[this.repeat_key].0)
+                    .show_ui(ui, |ui| {
+                        for (i, (n, _)) in REPEAT_KEYS.iter().enumerate() {
+                            ui.selectable_value(&mut this.repeat_key, i, *n);
+                        }
+                    });
+                ui.end_row();
+                ui.label(RichText::new("Every:").color(hud_muted()));
+                let options: Vec<(usize, &str)> = REPEAT_EVERY.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
+                segmented(ui, &mut this.repeat_every, &options, true);
+                ui.end_row();
+            });
+            ui.add_space(8.0);
             let running = this.repeat.is_some();
             let label = if running { "Stop Tapping".to_string() } else { format!("Start Tapping {}", REPEAT_KEYS[this.repeat_key].0) };
             let b = egui::Button::new(RichText::new(label).color(Color32::WHITE))
-                .fill(if running { Color32::from_rgb(72, 72, 76) } else { Color32::from_rgb(10, 132, 255) })
+                .fill(if running { Color32::from_rgb(72, 72, 76) } else { accent() })
                 .rounding(Rounding::same(6.0))
                 .min_size(Vec2::new(ui.available_width(), 26.0));
             if ui.add(b).clicked() {
@@ -504,36 +609,51 @@ impl Console {
         let on = self.connected();
         let ctx = ui.ctx().clone();
         self.hud_popup(ui, 2, button, 240.0, |this, ui| {
-            let item = |ui: &mut egui::Ui, label: &str, enabled: bool| -> bool {
+            // A menu row: a tick column on the leading side, as in Mac menus.
+            let item = |ui: &mut egui::Ui, label: &str, enabled: bool, ticked: bool| -> bool {
                 let b = egui::Button::new(RichText::new(label).color(if enabled { hud_text() } else { hud_muted() }))
                     .fill(Color32::TRANSPARENT)
                     .min_size(Vec2::new(ui.available_width(), 24.0));
-                ui.add_enabled(enabled, b).clicked()
+                let mut r = ui.add_enabled(enabled, b);
+                if ticked {
+                    let c = Pos2::new(r.rect.min.x + 9.0, r.rect.center().y);
+                    let pts = vec![c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.5, -3.2)];
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.6_f32, hud_text())));
+                    let label = label.to_string();
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, true, &label));
+                }
+                r = r.on_hover_cursor(egui::CursorIcon::Default);
+                r.clicked()
             };
             ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().button_padding.x = 20.0;
             let mut chosen = None;
-            if item(ui, "Send Windows Key", on) {
+            if item(ui, "Send Windows Key", on, false) {
                 chosen = Some(Action::WindowsKey);
             }
             for (label, a, bit) in [("Caps Lock", Action::CapsLock, proto::LED_CAPS), ("Num Lock", Action::NumLock, proto::LED_NUM), ("Scroll Lock", Action::ScrollLock, proto::LED_SCROLL)] {
-                let lit = this.st.leds & bit != 0;
-                if item(ui, &format!("{label}{}", if lit { "  (on)" } else { "" }), on) {
+                let lit = on && this.st.leds & bit != 0;
+                if item(ui, label, on, lit) {
                     chosen = Some(a);
                 }
             }
             ui.separator();
-            if item(ui, "Auto-Adjust Picture", on) {
+            if item(ui, "Auto-Adjust Picture", on, false) {
                 chosen = Some(Action::AutoAdjust);
             }
-            if item(ui, "Save Snapshot to Desktop", on) {
+            if item(ui, "Save Snapshot to Desktop", on, false) {
                 chosen = Some(Action::Snapshot);
             }
             ui.separator();
+            if item(ui, "Settings…", true, false) {
+                chosen = Some(Action::Settings);
+            }
+            ui.separator();
             if on {
-                if item(ui, "Disconnect", true) {
+                if item(ui, "Disconnect", true, false) {
                     chosen = Some(Action::Disconnect);
                 }
-            } else if item(ui, "Connect", true) {
+            } else if item(ui, "Connect", true, false) {
                 chosen = Some(Action::Connect);
             }
             if let Some(a) = chosen {
@@ -543,30 +663,37 @@ impl Console {
         });
     }
 
-    /// A popover under the toolbar: paste text, press Type, and it's typed on the server.
+    /// A HUD popover under the Type Text button: paste text, press Type, and it's typed on the
+    /// server. It looks like the toolbar's other popovers.
     fn type_box(&mut self, ctx: &egui::Context, bar: Rect) {
         if !self.show_type {
             self.type_rect = None;
             return;
         }
+        let button = self.type_button.unwrap_or(bar);
+        let width = 384.0;
+        let x = (button.center().x - width / 2.0).max(8.0);
         let r = egui::Area::new(egui::Id::new("type-box"))
-            .fixed_pos(Pos2::new(bar.center().x - 180.0, bar.max.y + 8.0))
+            .fixed_pos(Pos2::new(x, button.max.y + 12.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
-                    ui.set_width(360.0);
-                    ui.label(RichText::new("Type Text on Server").strong());
-                    ui.label(RichText::new("Paste or write text. It's typed with a US keyboard layout. Nothing is sent until you click Type.").size(11.0).color(muted()));
+                hud_style(ui);
+                hud_frame().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                    ui.set_width(width - 24.0);
+                    ui.label(RichText::new("Type Text on Server").strong().color(hud_text()));
+                    ui.label(RichText::new("Paste or write text. It's typed with a US keyboard layout. Nothing is sent until you click Type.").size(11.0).color(hud_muted()));
                     ui.add_space(2.0);
+                    ui.visuals_mut().extreme_bg_color = Color32::from_black_alpha(90);
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(30));
                     let edit = ui.add(egui::TextEdit::multiline(&mut self.type_text).desired_rows(3).desired_width(f32::INFINITY));
                     if self.type_focus {
                         edit.request_focus();
                         self.type_focus = false;
                     }
-                    ui.checkbox(&mut self.type_enter, "Press Return at the end");
+                    checkbox(ui, &mut self.type_enter, "Press Return at the end");
                     let skipped = self.type_text.chars().filter(|c| proto::hid_for_char(*c).is_none()).count();
                     if skipped > 0 {
-                        ui.label(RichText::new(format!("{skipped} character(s) can't be typed and will be skipped.")).size(11.0).color(warn()));
+                        ui.label(RichText::new(format!("{skipped} character(s) can't be typed and will be skipped.")).size(11.0).color(Color32::from_rgb(255, 159, 10)));
                     }
                     ui.add_space(4.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -576,12 +703,14 @@ impl Console {
                             self.type_out(&text, self.type_enter);
                             self.show_type = false;
                         }
-                        if ui.add(push_button("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let cancel = egui::Button::new("Cancel").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(72.0, 22.0));
+                        if ui.add(cancel).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.show_type = false;
                         }
                     });
                 });
             });
+        popover_arrow(ctx, r.response.layer_id, r.response.rect, button);
         self.type_rect = Some(r.response.rect);
     }
 
@@ -615,6 +744,7 @@ impl Console {
                             p.line_segment([r.center() + Vec2::new(-d, -d), r.center() + Vec2::new(d, d)], s);
                             p.line_segment([r.center() + Vec2::new(-d, d), r.center() + Vec2::new(d, -d)], s);
                         }
+                        name_for_voiceover(&resp, egui::WidgetType::Button, "Close Keyboard");
                         if resp.on_hover_text("Close the keyboard").clicked() {
                             self.show_keyboard = false;
                         }
@@ -635,8 +765,8 @@ impl Console {
                                         continue;
                                     }
                                     let (fill, color) = match self.vmods.get(&u).copied() {
-                                        Some(ModState::Once) => (Color32::from_rgba_unmultiplied(10, 132, 255, 120), Color32::WHITE),
-                                        Some(ModState::Held) => (Color32::from_rgb(10, 132, 255), Color32::WHITE),
+                                        Some(ModState::Once) => (alpha(accent(), 120), Color32::WHITE),
+                                        Some(ModState::Held) => (accent(), Color32::WHITE),
                                         None if proto::is_modifier(u) => (hud_modkey(), hud_muted()),
                                         None => (hud_key(), hud_text()),
                                     };
@@ -732,6 +862,7 @@ impl Console {
             ] {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(72.0, 48.0), Sense::click());
                 let on = self.settings_tab == tab;
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label));
                 let p = ui.painter();
                 if on || resp.hovered() {
                     let f = match (crate::theme::is_dark(), on) {
@@ -761,15 +892,8 @@ impl Console {
     }
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
+        // Light and dark follow the Mac's own Appearance setting, so there's no choice here.
         let ctx = ui.ctx().clone();
-        form_row(ui, "Appearance:", |ui| {
-            let mut t = ctx.options(|o| o.theme_preference);
-            if segmented(ui, &mut t, &[(egui::ThemePreference::System, "Auto"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::Dark, "Dark")]) {
-                ctx.set_theme(t);
-                files::save_theme(t);
-            }
-        });
-        form_separator(ui);
         form_row(ui, "Mouse:", |ui| {
             let mut rel = self.rel_mode;
             ui.radio_value(&mut rel, false, "Absolute — the pointer goes where you point");
@@ -789,7 +913,7 @@ impl Console {
             form_note(ui, "Click the picture to capture the mouse; press left Control-Option-Shift to release it.");
         }
         form_row(ui, "", |ui| {
-            ui.checkbox(&mut self.lefty, "Swap left and right buttons");
+            checkbox(ui, &mut self.lefty, "Swap left and right buttons");
         });
         form_row(ui, "Mouse updates:", |ui| {
             egui::ComboBox::from_id_salt("hz").selected_text(format!("{} per second", self.mouse_hz)).show_ui(ui, |ui| {
@@ -846,6 +970,7 @@ impl Console {
                         (Vec2::new(0.0, 1.0), 2, "posY", 1, "Move down"),
                     ] {
                         let b = ui.add(egui::Button::new("").min_size(Vec2::new(28.0, 22.0)));
+                        name_for_voiceover(&b, egui::WidgetType::Button, help);
                         let c = b.rect.center();
                         let n = Vec2::new(-dir.y, dir.x);
                         let col = if b.enabled() { text() } else { tertiary() };
@@ -901,7 +1026,7 @@ impl Console {
             form_row(ui, "Dongle mouse:", |ui| {
                 for (i, name, label) in [(8, "forceRel", "Force relative mouse"), (6, "macosMouse", "Mac server mouse scaling"), (5, "mouseDis", "Turn the mouse off")] {
                     let mut v = self.st.cooked[i] != 0;
-                    if ui.checkbox(&mut v, label).changed() {
+                    if checkbox(ui, &mut v, label).changed() {
                         self.st.cooked[i] = v as i32;
                         self.send(proto::set_misc_msg(name, v as i32));
                     }
@@ -945,21 +1070,36 @@ impl Console {
         form_separator(ui);
         let (fpga, fw) = files::file_state(self.data_dir.as_deref());
         form_row(ui, "Dongle files:", |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.folder_text).hint_text("Folder with usbip.fgz").desired_width(220.0));
-                if ui.add(push_button("Use")).clicked() {
-                    let p = PathBuf::from(self.folder_text.trim());
-                    if files::choose_data_dir(&p) {
-                        self.data_dir = Some(p);
-                        self.message = "Folder set.".into();
-                        if self.connected() && !self.st.fpga_loaded && !self.st.fpga_loading {
-                            self.load_fpga();
-                        }
-                    } else {
-                        self.message = "That folder has no usbip.fgz.".into();
+            let mut picked = None;
+            if native::HAS_FOLDER_PICKER {
+                // The standard Open panel, as Mac apps do, rather than typing a path.
+                ui.horizontal(|ui| {
+                    if ui.add(push_button("Choose…")).on_hover_text("Choose the folder that has usbip.fgz").clicked() {
+                        picked = native::choose_folder("Choose the folder that has usbip.fgz.", self.data_dir.as_deref());
                     }
+                    let shown = self.data_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "No folder chosen".into());
+                    ui.add(egui::Label::new(RichText::new(shown).size(11.0).color(muted())).truncate());
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.folder_text).hint_text("Folder with usbip.fgz").desired_width(220.0));
+                    if ui.add(push_button("Use")).clicked() {
+                        picked = Some(PathBuf::from(self.folder_text.trim()));
+                    }
+                });
+            }
+            if let Some(p) = picked {
+                if files::choose_data_dir(&p) {
+                    self.folder_text = p.display().to_string();
+                    self.data_dir = Some(p);
+                    self.message = "Folder set.".into();
+                    if self.connected() && !self.st.fpga_loaded && !self.st.fpga_loading {
+                        self.load_fpga();
+                    }
+                } else {
+                    self.message = "That folder has no usbip.fgz.".into();
                 }
-            });
+            }
             ui.label(RichText::new(format!(
                 "Picture engine {} · Firmware {}",
                 if fpga { "found" } else { "missing" },

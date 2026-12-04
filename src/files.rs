@@ -1,7 +1,7 @@
 //! Where the dongle's support files are, and the few preferences the app remembers
-//! (light/dark choice and the support-file folder), kept in one small text file.
+//! (the support-file folder, picture positions and a few Settings choices), kept in one small
+//! text file.
 
-use eframe::egui::ThemePreference;
 use std::path::{Path, PathBuf};
 
 /// The picture engine the dongle loads every time it starts.
@@ -39,21 +39,14 @@ fn write_pref(key: &str, value: &str) {
     let _ = std::fs::write(path, lines.join("\n") + "\n");
 }
 
-pub fn saved_theme() -> ThemePreference {
-    match read_pref("theme").as_deref() {
-        Some("light") => ThemePreference::Light,
-        Some("dark") => ThemePreference::Dark,
-        _ => ThemePreference::System,
-    }
+/// A remembered setting, if there is one and it reads back as a `T`.
+pub fn saved<T: std::str::FromStr>(key: &str) -> Option<T> {
+    read_pref(key)?.parse().ok()
 }
 
-pub fn save_theme(t: ThemePreference) {
-    let v = match t {
-        ThemePreference::Light => "light",
-        ThemePreference::Dark => "dark",
-        ThemePreference::System => "system",
-    };
-    write_pref("theme", v);
+/// Remember a setting for next time.
+pub fn save(key: &str, value: impl std::fmt::Display) {
+    write_pref(key, &value.to_string());
 }
 
 /// Picture position (posX, posY) chosen for one screen mode, e.g. "1024x768@60".

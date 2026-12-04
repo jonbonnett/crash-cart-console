@@ -135,6 +135,9 @@ pub struct Console {
     menu_tried: bool,
     popup: u8,
     popup_rect: Option<Rect>,
+    type_button: Option<Rect>,
+    /// The Settings choices as last written to the preferences file.
+    saved_prefs: String,
 }
 
 const REPEAT_KEYS: [(&str, u8); 10] = [("F1", 0x3A), ("F2", 0x3B), ("F8", 0x41), ("F10", 0x43), ("F11", 0x44),
@@ -174,8 +177,8 @@ impl Console {
             vmods: BTreeMap::new(),
             scheduled: Vec::new(),
             repeat: None,
-            repeat_key: 0,   // F1
-            repeat_every: 2, // every 1 s
+            repeat_key: files::saved::<usize>("one_tap_key").filter(|i| *i < REPEAT_KEYS.len()).unwrap_or(0), // F1
+            repeat_every: files::saved::<usize>("one_tap_every").filter(|i| *i < REPEAT_EVERY.len()).unwrap_or(2), // 1 s
             rel_mode: false,
             locked: false,
             buttons: 0,
@@ -188,9 +191,9 @@ impl Console {
             dz: 0,
             wheel_acc: 0.0,
             last_send: Instant::now(),
-            mouse_hz: 125,
-            sensitivity: 1.0,
-            lefty: false,
+            mouse_hz: files::saved::<u32>("mouse_hz").filter(|hz| [60, 125, 250].contains(hz)).unwrap_or(125),
+            sensitivity: files::saved::<f32>("tracking_speed").map(|v| v.clamp(0.25, 3.0)).unwrap_or(1.0),
+            lefty: files::saved::<bool>("swap_buttons").unwrap_or(false),
             firmware_prompt: None,
             installing_until: None,
             screenshot,
@@ -212,11 +215,13 @@ impl Console {
             type_rect: None,
             type_focus: false,
             title: String::new(),
-            settings_tab: SettingsTab::default(),
+            settings_tab: files::saved::<String>("settings_pane").map(|n| SettingsTab::from_name(&n)).unwrap_or_default(),
             menu: None,
             menu_tried: false,
             popup: 0,
             popup_rect: None,
+            type_button: None,
+            saved_prefs: String::new(),
         }
     }
 
@@ -963,6 +968,10 @@ impl eframe::App for Console {
         let busy = self.pending || !self.scheduled.is_empty() || self.repeat.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 8 } else { 100 }));
         crate::theme::follow(ctx);
+        // Full screen can also be entered with the green window button or the Window menu.
+        if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.fullscreen = fs;
+        }
         self.frames += 1;
         if let Some(path) = self.screenshot.clone() {
             if self.frames >= 120 && !self.shot_requested {
@@ -1019,6 +1028,7 @@ impl eframe::App for Console {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) && !self.kb_focus {
             self.show_settings = true;
         }
+        self.save_prefs();
         self.update_title(ctx);
         self.toolbar(ctx);
         self.keyboard_panel(ctx);
