@@ -1,0 +1,10 @@
+# Build output
+/target
+/dist
+
+# macOS
+.DS_Store
+
+# The dongle's support files come from the vendor's own app. Don't commit them.
+*.fgz
+*.fc5

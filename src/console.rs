@@ -1,0 +1,1037 @@
+//! The console window: the server's screen and the logic behind the controls. The Mac-style
+//! chrome (toolbar, Settings window, keyboard viewer, alerts) is in `chrome`, the menu bar in
+//! `macmenu`, the dongle's protocol in `proto` and the USB link in `usbdev`.
+
+#[path = "chrome.rs"]
+mod chrome;
+
+use crate::proto::{self, Status, TileDecoder, FB_H, FB_W};
+use crate::files;
+use crate::macmenu::MacMenu;
+use crate::theme::{accent, alpha, bg, good, muted, text, warn};
+use chrome::SettingsTab;
+use crate::usbdev::{self, DevEvent, Dongle};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Zoom {
+    Fit,
+    Scale(f32),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum ModState {
+    Once,
+    Held,
+}
+
+#[derive(Default)]
+struct DevState {
+    fpga_loaded: bool,
+    fpga_loading: bool,
+    fpga_total: usize,
+    fpga_base: usize,
+    fpga_done_at: Option<Instant>,
+    fpga_powered: bool,
+    kbd_type: Option<u8>,
+    km_okay: bool,
+    leds: u8,
+    no_video: u8,
+    w: u16,
+    h: u16,
+    hz: u8,
+    bps: f64,
+    fps: u8,
+    misc: Option<[u8; 9]>,
+    cooked: [i32; 9],
+    versions: Vec<(String, String)>,
+    need_versions: bool,
+    main_stamp: Option<u32>,
+    ddc_which: u8,
+    vmode_text: Option<String>,
+}
+
+pub struct Console {
+    decoder: Arc<Mutex<TileDecoder>>,
+    dongle: Option<Dongle>,
+    st: DevState,
+    data_dir: Option<PathBuf>,
+    folder_text: String,
+    texture: Option<egui::TextureHandle>,
+    ctx: Option<egui::Context>,
+    active: (usize, usize),
+    zoom: Zoom,
+    show_settings: bool,
+    show_keyboard: bool,
+    overlay: Option<String>,
+    progress: Option<(String, f32)>,
+    message: String,
+    last_scan: Instant,
+    auto_connect: bool,
+    first_seen: Option<Instant>,
+    open_failures: u32,
+    usb_seen: Vec<usbdev::Seen>,
+    toast_text: String,
+    toast_at: Instant,
+    status_retry: Option<Instant>,
+    last_status_poll: Instant,
+    // keyboard
+    kb_focus: bool,
+    held: BTreeSet<u8>,
+    prev_mods: [bool; 4],
+    vmods: BTreeMap<u8, ModState>,
+    scheduled: Vec<(Instant, Vec<u8>)>,
+    repeat: Option<(u8, Duration, Instant, String)>,
+    repeat_key: usize,
+    repeat_every: usize,
+    // mouse
+    rel_mode: bool,
+    locked: bool,
+    buttons: u8,
+    pos: (i32, i32),
+    pending: bool,
+    dx: i32,
+    dy: i32,
+    fx: f32,
+    fy: f32,
+    dz: i32,
+    wheel_acc: f32,
+    last_send: Instant,
+    mouse_hz: u32,
+    sensitivity: f32,
+    lefty: bool,
+    // firmware
+    firmware_prompt: Option<Vec<u8>>,
+    installing_until: Option<Instant>,
+    // screenshot mode
+    screenshot: Option<PathBuf>,
+    frames: u32,
+    shot_requested: bool,
+    quit_at: Option<Instant>,
+    fullscreen: bool,
+    // minimal toolbar
+    bar_until: Instant,
+    bar_rect: Option<Rect>,
+    show_type: bool,
+    type_text: String,
+    type_enter: bool,
+    // picture rate actually shown
+    shown_fps: u32,
+    fps_count: u32,
+    fps_at: Instant,
+    tex_nearest: bool,
+    shown_scale: f32,
+    vkb_rect: Option<Rect>,
+    type_rect: Option<Rect>,
+    type_focus: bool,
+    title: String,
+    settings_tab: SettingsTab,
+    menu: Option<MacMenu>,
+    menu_tried: bool,
+    popup: u8,
+    popup_rect: Option<Rect>,
+}
+
+const REPEAT_KEYS: [(&str, u8); 10] = [("F1", 0x3A), ("F2", 0x3B), ("F8", 0x41), ("F10", 0x43), ("F11", 0x44),
+    ("F12", 0x45), ("Del", 0x4C), ("Esc", 0x29), ("Enter", 0x28), ("Space", 0x2C)];
+const REPEAT_EVERY: [(&str, u64); 4] = [("0.25 s", 250), ("0.5 s", 500), ("1 s", 1000), ("2 s", 2000)];
+
+impl Console {
+    pub fn new(data_dir: Option<PathBuf>, screenshot: Option<PathBuf>, quit_at: Option<Instant>) -> Self {
+        let shooting = screenshot.is_some();
+        Self {
+            decoder: Arc::new(Mutex::new(TileDecoder::default())),
+            dongle: None,
+            st: DevState { no_video: 99, need_versions: true, ..Default::default() },
+            folder_text: data_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+            data_dir,
+            texture: None,
+            ctx: None,
+            active: (1024, 768),
+            zoom: Zoom::Fit,
+            show_settings: false,
+            show_keyboard: false,
+            overlay: None,
+            progress: None,
+            message: String::new(),
+            last_scan: Instant::now() - Duration::from_secs(5),
+            auto_connect: !shooting,
+            first_seen: None,
+            open_failures: 0,
+            usb_seen: Vec::new(),
+            toast_text: String::new(),
+            toast_at: Instant::now(),
+            status_retry: None,
+            last_status_poll: Instant::now(),
+            kb_focus: false,
+            held: BTreeSet::new(),
+            prev_mods: [false; 4],
+            vmods: BTreeMap::new(),
+            scheduled: Vec::new(),
+            repeat: None,
+            repeat_key: 0,   // F1
+            repeat_every: 2, // every 1 s
+            rel_mode: false,
+            locked: false,
+            buttons: 0,
+            pos: (0, 0),
+            pending: false,
+            dx: 0,
+            dy: 0,
+            fx: 0.0,
+            fy: 0.0,
+            dz: 0,
+            wheel_acc: 0.0,
+            last_send: Instant::now(),
+            mouse_hz: 125,
+            sensitivity: 1.0,
+            lefty: false,
+            firmware_prompt: None,
+            installing_until: None,
+            screenshot,
+            frames: 0,
+            shot_requested: false,
+            quit_at,
+            fullscreen: false,
+            bar_until: Instant::now() + Duration::from_secs(3),
+            bar_rect: None,
+            show_type: false,
+            type_text: String::new(),
+            type_enter: false,
+            shown_fps: 0,
+            fps_count: 0,
+            fps_at: Instant::now(),
+            tex_nearest: false,
+            shown_scale: 1.0,
+            vkb_rect: None,
+            type_rect: None,
+            type_focus: false,
+            title: String::new(),
+            settings_tab: SettingsTab::default(),
+            menu: None,
+            menu_tried: false,
+            popup: 0,
+            popup_rect: None,
+        }
+    }
+
+    fn connected(&self) -> bool {
+        self.dongle.is_some()
+    }
+    fn send(&self, m: Vec<u8>) {
+        if let Some(d) = &self.dongle {
+            d.send(m);
+        }
+    }
+    fn cmd(&self, c: u8) {
+        self.send(vec![c]);
+    }
+
+    // ------------------------------------------------------------ connection
+    fn try_connect(&mut self, by_hand: bool) {
+        let (found, seen) = usbdev::scan();
+        self.usb_seen = seen;
+        let Some(info) = found else {
+            self.first_seen = None;
+            let other = self.usb_seen.iter().find(|s| s.same_maker && !s.ours).map(|s| s.label.clone());
+            if by_hand {
+                let why = match other {
+                    Some(l) => format!("Found a device from the same maker, but not the crash cart dongle:\n{l}"),
+                    None => "No dongle found. Check both cables. On a USB hub, try a powered hub\nor a port directly on this Mac (the dongle needs full power).\nSettings → USB devices shows everything this Mac can see.".into(),
+                };
+                self.overlay = Some(why.clone());
+                self.message = why.lines().next().unwrap_or("").into();
+            }
+            return;
+        };
+        // Behind a hub the dongle can take a moment to be ready after it appears.
+        if !by_hand {
+            let first = *self.first_seen.get_or_insert_with(Instant::now);
+            if first.elapsed() < Duration::from_millis(800) {
+                return;
+            }
+        }
+        let wake: usbdev::Waker = match &self.ctx {
+            Some(c) => {
+                let c = c.clone();
+                std::sync::Arc::new(move || c.request_repaint())
+            }
+            None => std::sync::Arc::new(|| {}),
+        };
+        match Dongle::open(&info, self.decoder.clone(), wake) {
+            Ok(d) => {
+                self.open_failures = 0;
+                self.st = DevState { no_video: 99, need_versions: true, ..Default::default() };
+                self.dongle = Some(d);
+                self.overlay = Some("Connecting…".into());
+                // Start-up: (Linux mode), versions, status.
+                if cfg!(target_os = "linux") {
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.cmd(b'l');
+                }
+                self.cmd(b'v');
+                self.cmd(b's');
+                self.status_retry = Some(Instant::now() + Duration::from_secs(3));
+            }
+            Err(e) => {
+                // Keep trying, a little less often each time (1 s up to 5 s).
+                self.open_failures += 1;
+                let wait = self.open_failures.min(5) as u64;
+                self.last_scan = Instant::now() + Duration::from_secs(wait.saturating_sub(1));
+                self.message = format!("Found the dongle but couldn't open it yet: {e} Retrying…");
+                if by_hand || self.open_failures >= 3 {
+                    self.overlay = Some(format!(
+                        "Found the dongle but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on this Mac."
+                    ));
+                }
+            }
+        }
+    }
+    fn disconnect(&mut self, reason: &str) {
+        self.first_seen = None;
+        if let Some(d) = self.dongle.take() {
+            d.close();
+        }
+        self.held.clear();
+        self.vmods.clear();
+        self.overlay = Some(reason.to_string());
+        self.progress = None;
+        self.message = reason.lines().next().unwrap_or("").to_string();
+    }
+
+    fn poll_device(&mut self) {
+        let mut events = Vec::new();
+        if let Some(d) = &self.dongle {
+            while let Ok(e) = d.events.try_recv() {
+                events.push(e);
+            }
+        }
+        for e in events {
+            match e {
+                DevEvent::Reply(c, a) => self.on_reply(c, &a),
+                DevEvent::Log(t) => self.message = t,
+                DevEvent::Gone(why) => {
+                    self.disconnect(&why);
+                    self.auto_connect = true;
+                    self.last_scan = Instant::now(); // give it a moment before reconnecting
+                }
+            }
+        }
+        if let Some(t) = self.status_retry {
+            if Instant::now() >= t {
+                self.status_retry = None;
+                if self.connected() && self.st.no_video == 99 && !self.st.fpga_loading {
+                    self.cmd(b's');
+                }
+            }
+        }
+        // Ask the dongle for its status regularly, so a server that starts sending a picture
+        // (or changes mode) after we connected is noticed even if the dongle doesn't report it
+        // by itself: every second while there's no picture, every 3 s otherwise.
+        if self.connected() && !self.st.fpga_loading && self.installing_until.is_none() {
+            let every = if self.st.no_video != 0 { 1000 } else { 3000 };
+            if self.last_status_poll.elapsed() >= Duration::from_millis(every) {
+                self.last_status_poll = Instant::now();
+                self.cmd(b's');
+            }
+        }
+        // FPGA load progress, then the 2 s settle.
+        if self.st.fpga_loading {
+            if let Some(d) = &self.dongle {
+                let done = d.fpga_sent.load(Ordering::SeqCst).saturating_sub(self.st.fpga_base);
+                let f = done as f32 / self.st.fpga_total.max(1) as f32;
+                self.progress = Some(("Initializing...".into(), f.min(1.0)));
+                if done >= self.st.fpga_total && self.st.fpga_done_at.is_none() {
+                    self.st.fpga_done_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+            if self.st.fpga_done_at.is_some_and(|t| Instant::now() >= t) {
+                self.st.fpga_loading = false;
+                self.st.fpga_done_at = None;
+                self.progress = None;
+            }
+        }
+        if let Some(t) = self.installing_until {
+            let left = t.saturating_duration_since(Instant::now()).as_secs_f32();
+            self.progress = Some(("Installing firmware...".into(), 1.0 - left / 15.0));
+            if left <= 0.0 {
+                self.installing_until = None;
+                self.progress = None;
+            }
+        }
+        if !self.connected() && self.auto_connect && self.last_scan.elapsed() > Duration::from_secs(1) {
+            self.last_scan = Instant::now();
+            self.try_connect(false);
+        }
+    }
+
+    fn on_reply(&mut self, cmd: u8, a: &[u8]) {
+        if a.len() == 63 {
+            return; // a 63-byte reply is a bogus one: drop it
+        }
+        match cmd {
+            b'F' => {
+                self.cmd(b's');
+                self.st.fpga_loaded = true;
+                self.st.no_video = 99;
+                self.overlay = None;
+            }
+            b'W' => self.message = format!("Firmware upgrade failed: {}", proto::asciiz(a)),
+            b'X' => {
+                self.st.fpga_loading = false;
+                self.st.fpga_loaded = false;
+                self.overlay = Some(format!("FPGA load failed: {}", proto::asciiz(a)));
+            }
+            b'T' if a.len() >= 61 => {
+                self.message = format!(
+                    "Self test {}: {} {}",
+                    if a[0] != 0 { "failed" } else { "passed" },
+                    proto::asciiz(&a[1..31]),
+                    proto::asciiz(&a[31..61])
+                )
+            }
+            b'P' if !a.is_empty() => {
+                self.st.cooked[0] = a[0] as i32;
+                self.message = format!("Autophase completed. ({})", a[0]);
+            }
+            b'V' => {
+                let (stamp, rows, ddc) = proto::parse_versions(a);
+                self.st.main_stamp = Some(stamp);
+                self.st.versions = rows;
+                self.st.ddc_which = ddc;
+                self.st.need_versions = false;
+                self.check_firmware(stamp);
+            }
+            b'D' if a.len() >= 2 => {
+                let arg = u16::from_be_bytes([a[0], a[1]]);
+                self.message = format!("Dongle: {}", proto::asciiz(&a[2..]).replacen("%d", &arg.to_string(), 1));
+            }
+            b'I' if a.len() >= 26 => {
+                let h = |i: usize| u16::from_be_bytes([a[i * 2], a[i * 2 + 1]]);
+                let pix = u32::from_be_bytes([a[22], a[23], a[24], a[25]]);
+                self.st.vmode_text = Some(format!(
+                    "Active area: {} x {}\nHorizontal: time={} width={} blank={}\nVertical: count={} width={} blank={}\nStatus {} mode {} ADC PLL {} ADC mode {}\nPixel clock: {}",
+                    h(5), h(4), h(1), h(3), h(7), h(0), h(2), h(6), a[16], a[17],
+                    u16::from_be_bytes([a[18], a[19]]), a[21], pix
+                ));
+            }
+            b'S' => {
+                if let Some(s) = proto::parse_status(a) {
+                    self.on_status(s);
+                }
+                if !self.st.fpga_loaded && !self.st.fpga_loading {
+                    self.load_fpga();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_status(&mut self, s: Status) {
+        if s.ticks != 0 {
+            self.st.bps = s.words as f64 * 16.0 * 1000.0 / s.ticks as f64;
+        }
+        self.st.fps = s.fps;
+        if self.st.misc != Some(s.misc) {
+            self.st.misc = Some(s.misc);
+            for (i, v) in s.misc.iter().enumerate() {
+                let mut v = *v as i32;
+                if (i == 1 || i == 2) && v >= 128 {
+                    v -= 256;
+                }
+                self.st.cooked[i] = v;
+            }
+            self.rel_mode = s.misc[7] != 0;
+        }
+        if self.st.no_video != s.no_video {
+            self.st.no_video = s.no_video;
+            if s.no_video == 0 {
+                // The server's picture is (back) on: start the stream and ask for a whole frame,
+                // so nothing from before the gap stays on screen.
+                self.overlay = None;
+                self.cmd(b'g');
+                self.cmd(b'i');
+                self.decoder.lock().unwrap().mark_all();
+            } else {
+                self.overlay = Some(
+                    proto::NO_VIDEO_NAMES.get(s.no_video as usize).map(|t| t.to_string())
+                        .unwrap_or_else(|| format!("Video problem {}", s.no_video)),
+                );
+            }
+        }
+        if s.no_video == 0 && (self.st.w, self.st.h, self.st.hz) != (s.w, s.h, s.hz) {
+            self.st.w = s.w;
+            self.st.h = s.h;
+            self.st.hz = s.hz;
+            self.active = ((s.w as usize).clamp(16, FB_W), (s.h as usize).clamp(16, FB_H));
+            self.decoder.lock().unwrap().mark_all();
+            self.cmd(b'g');
+            // Put back the position chosen for this mode (the server's BIOS and its operating
+            // system usually need different ones; otherwise an edge of the picture is cut off).
+            if let Some((x, y)) = files::saved_position(&self.mode_key()) {
+                self.st.cooked[1] = x;
+                self.st.cooked[2] = y;
+                self.send(proto::set_misc_msg("posX", x));
+                self.send(proto::set_misc_msg("posY", y));
+                self.decoder.lock().unwrap().mark_all();
+            }
+        }
+        self.st.km_okay = s.km_okay;
+        self.st.leds = s.leds;
+        self.st.kbd_type = Some(s.kbd_type);
+        self.st.fpga_powered = s.fpga_powered;
+        self.st.fpga_loaded = s.fpga_loaded;
+        if self.st.fpga_powered && self.st.need_versions {
+            self.cmd(b'v');
+        }
+    }
+
+    fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+        let p = self.data_dir.as_ref()?.join(name);
+        std::fs::read(p).ok()
+    }
+
+    fn load_fpga(&mut self) {
+        let Some(raw) = self.read_file(files::FPGA_FILE) else {
+            self.overlay = Some(
+                "The dongle needs its picture engine file (usbip.fgz).\nOpen Settings, Advanced, and choose its folder.".into(),
+            );
+            self.show_settings = true;
+            return;
+        };
+        let data = if raw.starts_with(&[0x1F, 0x8B]) {
+            let mut out = Vec::new();
+            if flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).is_err() {
+                self.overlay = Some("usbip.fgz could not be unpacked.".into());
+                return;
+            }
+            out
+        } else {
+            raw
+        };
+        let Some(d) = &self.dongle else { return };
+        let msgs = proto::fpga_messages(&data, d.high_speed);
+        self.st.fpga_loading = true;
+        self.st.fpga_total = msgs.len();
+        self.st.fpga_base = d.fpga_sent.load(Ordering::SeqCst);
+        self.st.fpga_done_at = None;
+        for m in msgs {
+            d.send(m);
+        }
+    }
+
+    fn check_firmware(&mut self, stamp: u32) {
+        if let Some(fw) = self.read_file(files::FIRMWARE_FILE) {
+            if let Some(have) = proto::firmware_stamp(&fw) {
+                if have != 0 && have != stamp {
+                    self.firmware_prompt = Some(fw);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ keyboard
+    fn key(&mut self, usage: u8, down: bool) {
+        if down {
+            self.held.insert(usage);
+        } else {
+            self.held.remove(&usage);
+        }
+        let all_up = self.held.is_empty() && self.vmods.is_empty();
+        self.send(proto::key_msg(usage, down, all_up));
+    }
+    /// Press keys in order, release them in reverse 50 ms later.
+    fn press_sequence(&mut self, seq: &[u8]) {
+        for &u in seq {
+            self.held.insert(u);
+            self.send(proto::key_msg(u, true, false));
+        }
+        let at = Instant::now() + Duration::from_millis(50);
+        for (i, &u) in seq.iter().rev().enumerate() {
+            let last = i == seq.len() - 1;
+            self.held.remove(&u);
+            let all_up = last && self.held.is_empty() && self.vmods.is_empty();
+            self.scheduled.push((at, proto::key_msg(u, false, all_up)));
+        }
+    }
+    fn vkb_tap(&mut self, u: u8) {
+        if proto::is_modifier(u) {
+            match self.vmods.get(&u).copied() {
+                None => {
+                    self.vmods.insert(u, ModState::Once);
+                    self.send(proto::key_msg(u, true, false));
+                }
+                Some(ModState::Once) => {
+                    self.vmods.insert(u, ModState::Held);
+                }
+                Some(ModState::Held) => {
+                    self.vmods.remove(&u);
+                    let all_up = self.held.is_empty() && self.vmods.is_empty();
+                    self.send(proto::key_msg(u, false, all_up));
+                }
+            }
+            return;
+        }
+        self.press_sequence(&[u]);
+        let once: Vec<u8> = self.vmods.iter().filter(|(_, s)| **s == ModState::Once).map(|(k, _)| *k).collect();
+        let at = Instant::now() + Duration::from_millis(55);
+        for m in once.iter().rev() {
+            self.vmods.remove(m);
+            let all_up = self.held.is_empty() && self.vmods.is_empty();
+            self.scheduled.push((at, proto::key_msg(*m, false, all_up)));
+        }
+    }
+    fn release_all(&mut self) {
+        let keys: Vec<u8> = self.held.iter().chain(self.vmods.keys()).copied().collect();
+        self.held.clear();
+        self.vmods.clear();
+        for (i, u) in keys.iter().enumerate() {
+            self.send(proto::key_msg(*u, false, i == keys.len() - 1));
+        }
+    }
+    fn run_scheduled(&mut self) {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.scheduled).into_iter().partition(|(t, _)| *t <= now);
+        self.scheduled = later;
+        for (_, m) in due {
+            self.send(m);
+        }
+        if let Some((u, every, last, _)) = self.repeat.clone() {
+            if now.duration_since(last) >= every {
+                if let Some(r) = &mut self.repeat {
+                    r.2 = now;
+                }
+                if self.connected() {
+                    self.send(proto::key_msg(u, true, false));
+                    let all_up = self.held.is_empty() && self.vmods.is_empty();
+                    self.scheduled.push((now + Duration::from_millis(50), proto::key_msg(u, false, all_up)));
+                }
+            }
+        }
+    }
+
+    /// Keys typed on this computer go to the server while the picture has the keyboard.
+    fn take_keyboard(&mut self, ctx: &egui::Context) {
+        if !self.kb_focus || !self.connected() {
+            return;
+        }
+        let (events, mods) = ctx.input_mut(|i| {
+            let mut taken = Vec::new();
+            i.events.retain(|e| {
+                let ours = matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
+                    | egui::Event::Cut | egui::Event::Paste(_));
+                if ours {
+                    taken.push(e.clone());
+                }
+                !ours
+            });
+            (taken, i.modifiers)
+        });
+        // Modifier keys aren't key events: follow their state instead. Cmd on a Mac = Windows key.
+        let now = [mods.ctrl, mods.shift, mods.alt, mods.mac_cmd];
+        let usages = [proto::LCTRL, proto::LSHIFT, proto::LALT, proto::LWIN];
+        for i in 0..4 {
+            if now[i] != self.prev_mods[i] {
+                self.key(usages[i], now[i]);
+            }
+        }
+        self.prev_mods = now;
+        if mods.ctrl && mods.alt && mods.shift {
+            self.release_all();
+            self.prev_mods = [true; 4]; // wait for them to be let go before sending again
+            self.kb_focus = false;
+            self.unlock(ctx);
+            self.message = "Released the mouse and keyboard.".into();
+            return;
+        }
+        for e in events {
+            if let egui::Event::Key { key, physical_key, pressed, repeat, .. } = e {
+                if repeat {
+                    continue;
+                }
+                let Some(u) = proto::hid_for(physical_key.unwrap_or(key)) else { continue };
+                if pressed {
+                    self.key(u, true);
+                } else if self.held.contains(&u) {
+                    self.key(u, false);
+                } else {
+                    // e.g. Cmd+C/V/X: the press became a copy/paste event, only the release came.
+                    self.press_sequence(&[u]);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ mouse
+    fn unlock(&mut self, ctx: &egui::Context) {
+        if self.locked {
+            self.locked = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+        }
+    }
+    fn lock(&mut self, ctx: &egui::Context) {
+        self.locked = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+    }
+    fn flush_mouse(&mut self) {
+        if !self.pending {
+            return;
+        }
+        self.last_send = Instant::now();
+        if self.rel_mode {
+            self.send(proto::mouse_msg(false, self.buttons, self.dx, self.dy, self.dz));
+            self.dx = 0;
+            self.dy = 0;
+        } else {
+            self.send(proto::mouse_msg(true, self.buttons, self.pos.0, self.pos.1, self.dz));
+        }
+        self.dz = 0;
+        self.pending = false;
+    }
+    fn mouse(&mut self, ctx: &egui::Context, resp: &egui::Response, img: Rect) {
+        if !self.connected() {
+            return;
+        }
+        if resp.clicked() || resp.drag_started() {
+            self.kb_focus = true;
+            if self.rel_mode && !self.locked {
+                self.lock(ctx);
+                return;
+            }
+        }
+        let (pointer, down, raw, scroll) = ctx.input(|i| {
+            let mut b = 0u8;
+            if i.pointer.button_down(egui::PointerButton::Primary) { b |= 1; }
+            if i.pointer.button_down(egui::PointerButton::Secondary) { b |= 2; }
+            if i.pointer.button_down(egui::PointerButton::Middle) { b |= 4; }
+            let raw: Vec2 = i.raw.events.iter().filter_map(|e| match e {
+                egui::Event::MouseMoved(d) => Some(*d),
+                _ => None,
+            }).fold(Vec2::ZERO, |a, d| a + d);
+            (i.pointer.latest_pos(), b, raw, i.raw_scroll_delta.y)
+        });
+        let on_bar = ctx.memory(|m| m.any_popup_open()) || self.popup != 0
+            || pointer.is_some_and(|p| [self.bar_rect, self.vkb_rect, self.type_rect, if self.popup != 0 { self.popup_rect } else { None }].iter().flatten().any(|r| r.contains(p)));
+        let over = (pointer.is_some_and(|p| img.contains(p)) && !on_bar) || self.locked;
+        let mut b = if over || resp.dragged() { down } else { 0 };
+        if self.lefty {
+            b = (b & 4) | ((b & 1) << 1) | ((b & 2) >> 1);
+        }
+        if self.rel_mode {
+            if !self.locked {
+                return;
+            }
+            self.fx += raw.x * self.sensitivity;
+            self.fy += raw.y * self.sensitivity;
+            let (ix, iy) = (self.fx.trunc(), self.fy.trunc());
+            self.fx -= ix;
+            self.fy -= iy;
+            self.dx += ix as i32;
+            self.dy += iy as i32;
+            if self.dx != 0 || self.dy != 0 {
+                self.pending = true;
+            }
+        } else if let Some(p) = pointer {
+            if over || resp.dragged() {
+                let (w, h) = (self.active.0 as f32, self.active.1 as f32);
+                let x = (((p.x - img.min.x) * w / img.width()).floor()).clamp(0.0, w - 1.0) as i32;
+                let y = (((p.y - img.min.y) * h / img.height()).floor()).clamp(0.0, h - 1.0) as i32;
+                if (x, y) != self.pos {
+                    self.pos = (x, y);
+                    self.pending = true;
+                }
+            }
+        }
+        if over && scroll != 0.0 {
+            self.wheel_acc += scroll;
+            let notches = (self.wheel_acc / 100.0).trunc();
+            if notches != 0.0 {
+                self.wheel_acc -= notches * 100.0;
+                self.dz -= notches as i32 * 120; // scrolling up = negative
+                self.pending = true;
+            } else if scroll.abs() >= 50.0 {
+                self.wheel_acc = 0.0;
+                self.dz -= scroll.signum() as i32 * 120;
+                self.pending = true;
+            }
+        }
+        if b != self.buttons {
+            self.flush_mouse();
+            self.buttons = b;
+            self.pending = true;
+            self.flush_mouse();
+        } else if self.pending && self.last_send.elapsed() >= Duration::from_micros(1_000_000 / self.mouse_hz as u64) {
+            self.flush_mouse();
+        }
+    }
+
+    // ------------------------------------------------------------ picture
+    fn update_texture(&mut self, ctx: &egui::Context) {
+        if !self.connected() {
+            return;
+        }
+        let size = self.active;
+        let opts = self.texture_options();
+        let stale = self.texture.as_ref().map(|t| t.size() != [size.0, size.1]).unwrap_or(true)
+            || self.tex_nearest != (opts == egui::TextureOptions::NEAREST);
+        self.tex_nearest = opts == egui::TextureOptions::NEAREST;
+        if self.fps_at.elapsed() >= Duration::from_secs(1) {
+            self.shown_fps = self.fps_count;
+            self.fps_count = 0;
+            self.fps_at = Instant::now();
+        }
+        if stale {
+            // New or resized picture: upload all of it once.
+            let mut dec = self.decoder.lock().unwrap();
+            let data = dec.crop(size.0, size.1);
+            dec.take_patches(size.0, size.1);
+            drop(dec);
+            let img = egui::ColorImage::from_rgba_premultiplied([size.0, size.1], &data);
+            match &mut self.texture {
+                Some(t) => t.set(img, opts),
+                None => self.texture = Some(ctx.load_texture("server-screen", img, opts)),
+            }
+            return;
+        }
+        // Otherwise copy only the tiles that changed (the lock is held just for that copy).
+        let patches = self.decoder.lock().unwrap().take_patches(size.0, size.1);
+        if !patches.is_empty() {
+            self.fps_count += 1;
+        }
+        if let Some(t) = &mut self.texture {
+            for p in patches {
+                let img = egui::ColorImage::from_rgba_premultiplied([p.w, p.h], &p.rgba);
+                t.set_partial([p.x, p.y], img, opts);
+            }
+        }
+    }
+
+    /// Sharp pixels when the picture is shown at a whole-number size (100%, 200%), smooth otherwise.
+    fn texture_options(&self) -> egui::TextureOptions {
+        let whole = self.shown_scale >= 0.99 && (self.shown_scale - self.shown_scale.round()).abs() < 0.01;
+        if whole { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR }
+    }
+
+    fn snapshot(&mut self) {
+        let (w, h) = self.active;
+        let data = self.decoder.lock().unwrap().crop(w, h);
+        let dir = std::env::var("HOME").map(|h| PathBuf::from(h).join("Desktop")).unwrap_or_else(|_| PathBuf::from("."));
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let path = dir.join(format!("snapshot-{t}.png"));
+        let res = crate::write_png(&path, w as u32, h as u32, &data);
+        self.message = match res {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(e) => format!("Couldn't save the snapshot: {e}"),
+        };
+    }
+
+    // ------------------------------------------------------------ drawing
+    /// Queue key presses that type `text` (each key down, then up 15 ms later).
+    fn type_out(&mut self, text: &str, enter: bool) {
+        let mut at = Instant::now();
+        let step = Duration::from_millis(15);
+        let mut keys: Vec<(u8, bool)> = text.chars().filter_map(proto::hid_for_char).collect();
+        if enter {
+            keys.push((0x28, false));
+        }
+        for (u, shift) in keys {
+            if shift {
+                self.scheduled.push((at, proto::key_msg(proto::LSHIFT, true, false)));
+            }
+            self.scheduled.push((at, proto::key_msg(u, true, false)));
+            at += step;
+            self.scheduled.push((at, proto::key_msg(u, false, !shift)));
+            if shift {
+                self.scheduled.push((at, proto::key_msg(proto::LSHIFT, false, true)));
+            }
+            at += step;
+        }
+    }
+
+    fn screen(&mut self, ctx: &egui::Context) {
+        let live_now = self.connected() && self.st.no_video == 0 && self.texture.is_some();
+        let fill = if live_now { chrome::letterbox() } else { bg() };
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(fill)).show(ctx, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let (w, h) = (self.active.0 as f32, self.active.1 as f32);
+            let s = match self.zoom {
+                Zoom::Fit => (avail.width() / w).min(avail.height() / h).max(0.05),
+                Zoom::Scale(s) => s,
+            };
+            // Snap "fit" to exactly 100% when it's within a hair, for crisp text.
+            let s = if (s - 1.0).abs() < 0.02 { 1.0 } else { s };
+            self.shown_scale = s * ctx.pixels_per_point();
+            let mut img = Rect::from_center_size(avail.center(), Vec2::new(w * s, h * s));
+            // Bigger than the window (e.g. 100% after the server switched to a larger mode):
+            // keep the left and top edges in view rather than cutting them off.
+            if img.min.x < avail.min.x {
+                img = img.translate(Vec2::new(avail.min.x - img.min.x, 0.0));
+            }
+            if img.min.y < avail.min.y {
+                img = img.translate(Vec2::new(0.0, avail.min.y - img.min.y));
+            }
+            let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+            let p = ui.painter();
+            let live = self.connected() && self.st.no_video == 0 && self.texture.is_some();
+            if live {
+                if let Some(t) = &self.texture {
+                    p.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+                if self.kb_focus {
+                    p.rect_stroke(img.expand(1.5), Rounding::same(2.0), Stroke::new(2.0_f32, alpha(accent(), 170)));
+                }
+            } else {
+                self.idle_view(ctx, p, avail);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            if self.connected() {
+                let hovering = resp.hovered() && ctx.input(|i| i.pointer.latest_pos()).is_some_and(|q| img.contains(q));
+                if hovering && !self.rel_mode {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+                if resp.clicked_elsewhere() && !self.locked {
+                    self.kb_focus = false;
+                }
+                if live {
+                    self.mouse(ctx, &resp, img);
+                }
+            }
+            // Status card (progress, no signal, problems).
+            let card = match &self.progress {
+                Some((l, f)) => Some(format!("{l} {}%", (f * 100.0).round() as i32)),
+                None => self.overlay.clone(),
+            };
+            if let Some(t) = card {
+                // A HUD bezel, like the ones macOS shows for volume or brightness.
+                let hud_t = crate::theme::hud_text();
+                let galley = p.layout(t, egui::FontId::proportional(13.0), hud_t, 460.0);
+                let at = if live { avail.center() } else { Pos2::new(avail.center().x, avail.max.y - 110.0) };
+                let pad = Vec2::new(40.0, if self.progress.is_some() { 44.0 } else { 26.0 });
+                let r = Rect::from_center_size(at, galley.size() + pad);
+                p.rect(r, Rounding::same(12.0), crate::theme::hud_fill(), Stroke::new(1.0_f32, crate::theme::hud_stroke()));
+                p.galley(Pos2::new(r.center().x - galley.size().x / 2.0, r.min.y + 13.0), galley, hud_t);
+                if let Some((_, f)) = &self.progress {
+                    let bar = Rect::from_min_size(Pos2::new(r.min.x + 20.0, r.max.y - 16.0), Vec2::new(r.width() - 40.0, 4.0));
+                    p.rect_filled(bar, Rounding::same(2.0), Color32::from_white_alpha(40));
+                    p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * f.clamp(0.0, 1.0), 4.0)), Rounding::same(2.0), Color32::WHITE);
+                }
+            }
+            // Keep notices above the on-screen keyboard when it's open.
+            let bottom = self.vkb_rect.map(|r| r.min.y - 4.0).unwrap_or(avail.max.y);
+            // Small notices at the bottom that fade away.
+            let age = self.toast_at.elapsed().as_secs_f32();
+            if !self.toast_text.is_empty() && age < 4.0 {
+                let fade = ((4.0 - age).min(0.5) / 0.5).clamp(0.0, 1.0);
+                let galley = p.layout(self.toast_text.clone(), egui::FontId::proportional(12.5), crate::theme::hud_text().gamma_multiply(fade), 560.0);
+                let r = Rect::from_center_size(Pos2::new(avail.center().x, bottom - 56.0), galley.size() + Vec2::new(28.0, 14.0));
+                p.rect_filled(r, Rounding::same(10.0), crate::theme::hud_fill().gamma_multiply(fade));
+                p.galley(r.min + Vec2::new(14.0, 7.0), galley, Color32::WHITE);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            let hint_y = bottom - 18.0;
+            let hint = if self.locked {
+                Some("Mouse captured — press left Control-Option-Shift to release it")
+            } else if self.kb_focus && live {
+                Some("Typing goes to the server — press left Control-Option-Shift to stop")
+            } else {
+                None
+            };
+            if let Some(h) = hint {
+                let galley = p.layout_no_wrap(h.to_string(), egui::FontId::proportional(11.5), crate::theme::hud_muted());
+                let r = Rect::from_center_size(Pos2::new(avail.center().x, hint_y), galley.size() + Vec2::new(24.0, 10.0));
+                p.rect_filled(r, Rounding::same(11.0), crate::theme::hud_fill());
+                p.galley(r.min + Vec2::new(12.0, 5.0), galley, crate::theme::hud_muted());
+            }
+        });
+    }
+}
+
+impl eframe::App for Console {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+        // New video and replies wake the window themselves; this only keeps timers ticking
+        // (scheduled key releases, held-back mouse moves, the dongle scan).
+        let busy = self.pending || !self.scheduled.is_empty() || self.repeat.is_some();
+        ctx.request_repaint_after(Duration::from_millis(if busy { 8 } else { 100 }));
+        crate::theme::follow(ctx);
+        self.frames += 1;
+        if let Some(path) = self.screenshot.clone() {
+            if self.frames >= 120 && !self.shot_requested {
+                self.shot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            let shot = ctx.input(|i| i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            }));
+            if let Some(img) = shot {
+                if let Err(e) = crate::save_png(&path, &img) {
+                    eprintln!("could not save screenshot: {e}");
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if self.frames > 600 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if self.quit_at.is_some_and(|t| Instant::now() >= t) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+            self.release_all();
+            self.prev_mods = [false; 4];
+            self.unlock(ctx);
+        }
+        if let Some(d) = &self.dongle {
+            d.paused.store(ctx.input(|i| i.viewport().minimized.unwrap_or(false)), Ordering::Relaxed);
+        }
+        self.poll_device();
+        self.take_keyboard(ctx);
+        self.run_scheduled();
+        self.update_texture(ctx);
+        if self.message != self.toast_text {
+            self.toast_text = self.message.clone();
+            self.toast_at = Instant::now();
+        }
+        // The Mac menu bar: installed once, then its commands are run here.
+        if !self.menu_tried {
+            self.menu_tried = true;
+            let keys: Vec<&str> = REPEAT_KEYS.iter().map(|(n, _)| *n).collect();
+            self.menu = MacMenu::install(ctx, &keys);
+        }
+        if let Some(mut m) = self.menu.take() {
+            for a in m.poll() {
+                self.run_action(ctx, a);
+            }
+            m.sync(&self.menu_state());
+            self.menu = Some(m);
+        }
+        // Command-Comma also works where there's no menu bar.
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) && !self.kb_focus {
+            self.show_settings = true;
+        }
+        self.update_title(ctx);
+        self.toolbar(ctx);
+        self.keyboard_panel(ctx);
+        self.screen(ctx);
+        self.firmware_dialog(ctx);
+        self.settings_window(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.release_all();
+        if let Some(d) = &self.dongle {
+            d.close();
+        }
+    }
+}
+

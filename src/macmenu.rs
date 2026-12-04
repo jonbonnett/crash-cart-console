@@ -1,0 +1,220 @@
+//! The Mac menu bar (App, View, Server, Window menus) with the standard items and shortcuts.
+//! Every command in the floating toolbar is also here, as Apple's guidelines ask.
+//!
+//! Only a few Command shortcuts are used (⌘, ⌘Q ⌘H ⌘M ⌃⌘F): every other Command key press
+//! goes to the server as its Windows key, so menu shortcuts must not take them.
+//! On other systems this module does nothing.
+
+/// Something chosen from the menu bar.
+#[allow(dead_code)] // some are only reachable from the Mac menu bar
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Settings,
+    Snapshot,
+    TypeText,
+    FitWindow,
+    ActualSize,
+    ToggleKeyboard,
+    ToggleFullScreen,
+    CtrlAltDel,
+    WindowsKey,
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    BootKey(usize),
+    StopBootKey,
+    AutoAdjust,
+    ReplugKeyboard,
+    Connect,
+    Disconnect,
+}
+
+/// What the menu items should show (ticks, enabled) this frame.
+#[derive(Clone, PartialEq, Default)]
+pub struct MenuState {
+    pub connected: bool,
+    pub fit: bool,
+    pub keyboard: bool,
+    pub boot_running: bool,
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{Action, MenuState};
+    use muda::accelerator::{Accelerator, Code, Modifiers};
+    use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+
+    pub struct MacMenu {
+        _menu: Menu,
+        items: Vec<(String, Action)>,
+        fit: CheckMenuItem,
+        actual: CheckMenuItem,
+        keyboard: CheckMenuItem,
+        server_items: Vec<MenuItem>,
+        connect: MenuItem,
+        disconnect: MenuItem,
+        stop_boot: MenuItem,
+        last: Option<MenuState>,
+    }
+
+    impl MacMenu {
+        pub fn install(ctx: &eframe::egui::Context, boot_keys: &[&str]) -> Option<MacMenu> {
+            let mut items = Vec::new();
+            let mut item = |label: &str, action: Action, acc: Option<Accelerator>| {
+                let m = MenuItem::new(label, true, acc);
+                items.push((m.id().0.clone(), action));
+                m
+            };
+            let settings = item("Settings…", Action::Settings, Some(Accelerator::new(Some(Modifiers::META), Code::Comma)));
+            let snapshot = item("Save Snapshot to Desktop", Action::Snapshot, None);
+            let type_text = item("Type Text on Server…", Action::TypeText, None);
+            let ctrl_alt_del = item("Send Ctrl-Alt-Delete", Action::CtrlAltDel, None);
+            let win = item("Send Windows Key", Action::WindowsKey, None);
+            let caps = item("Caps Lock", Action::CapsLock, None);
+            let num = item("Num Lock", Action::NumLock, None);
+            let scroll = item("Scroll Lock", Action::ScrollLock, None);
+            let auto = item("Auto-Adjust Picture", Action::AutoAdjust, None);
+            let replug = item("Reconnect Keyboard and Mouse", Action::ReplugKeyboard, None);
+            let connect = item("Connect", Action::Connect, None);
+            let disconnect = item("Disconnect", Action::Disconnect, None);
+            let stop_boot = item("Stop Tapping", Action::StopBootKey, None);
+            let boot_items: Vec<MenuItem> = boot_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| item(&format!("Keep Tapping {k}"), Action::BootKey(i), None))
+                .collect();
+            let fullscreen = item("Enter Full Screen", Action::ToggleFullScreen,
+                Some(Accelerator::new(Some(Modifiers::META | Modifiers::CONTROL), Code::KeyF)));
+
+            let mut check = |label: &str, action: Action| {
+                let m = CheckMenuItem::new(label, true, false, None);
+                items.push((m.id().0.clone(), action));
+                m
+            };
+            let fit = check("Fit to Window", Action::FitWindow);
+            let actual = check("Actual Size", Action::ActualSize);
+            let keyboard = check("Show Keyboard", Action::ToggleKeyboard);
+
+            let menu = Menu::new();
+            let about = AboutMetadata {
+                name: Some("Crash Cart Console".into()),
+                version: Some(env!("CARGO_PKG_VERSION").into()),
+                comments: Some("The server's screen, keyboard and mouse through a USB crash cart dongle.".into()),
+                ..Default::default()
+            };
+            let app = Submenu::with_items("Crash Cart Console", true, &[
+                &PredefinedMenuItem::about(Some("About Crash Cart Console"), Some(about)),
+                &PredefinedMenuItem::separator(),
+                &settings,
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::services(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(None),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::show_all(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(None),
+            ]).ok()?;
+            let file = Submenu::with_items("File", true, &[&snapshot]).ok()?;
+            let edit = Submenu::with_items("Edit", true, &[
+                &PredefinedMenuItem::copy(None),
+                &PredefinedMenuItem::paste(None),
+                &PredefinedMenuItem::select_all(None),
+                &PredefinedMenuItem::separator(),
+                &type_text,
+            ]).ok()?;
+            let view = Submenu::with_items("View", true, &[
+                &fit,
+                &actual,
+                &PredefinedMenuItem::separator(),
+                &keyboard,
+                &PredefinedMenuItem::separator(),
+                &fullscreen,
+            ]).ok()?;
+            let boot = Submenu::new("One-Tap Key", true);
+            for b in &boot_items {
+                boot.append(b).ok()?;
+            }
+            boot.append(&PredefinedMenuItem::separator()).ok()?;
+            boot.append(&stop_boot).ok()?;
+            let server = Submenu::with_items("Server", true, &[
+                &ctrl_alt_del,
+                &win,
+                &PredefinedMenuItem::separator(),
+                &caps,
+                &num,
+                &scroll,
+                &PredefinedMenuItem::separator(),
+                &boot,
+                &PredefinedMenuItem::separator(),
+                &auto,
+                &replug,
+                &PredefinedMenuItem::separator(),
+                &connect,
+                &disconnect,
+            ]).ok()?;
+            let window = Submenu::with_items("Window", true, &[
+                &PredefinedMenuItem::minimize(None),
+                &PredefinedMenuItem::maximize(Some("Zoom")),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::bring_all_to_front(None),
+            ]).ok()?;
+            menu.append_items(&[&app, &file, &edit, &view, &server, &window]).ok()?;
+            menu.init_for_nsapp();
+            window.set_as_windows_menu_for_nsapp();
+
+            // Wake the window when something is chosen.
+            let c = ctx.clone();
+            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+                PENDING.lock().unwrap().push(e.id.0);
+                c.request_repaint();
+            }));
+
+            let mut server_items = vec![ctrl_alt_del, win, caps, num, scroll, auto, replug, type_text, snapshot];
+            server_items.extend(boot_items);
+            Some(MacMenu { _menu: menu, items, fit, actual, keyboard, server_items, connect, disconnect, stop_boot, last: None })
+        }
+
+        /// What was chosen since the last call.
+        pub fn poll(&mut self) -> Vec<Action> {
+            let ids = std::mem::take(&mut *PENDING.lock().unwrap());
+            ids.iter().filter_map(|id| self.items.iter().find(|(i, _)| i == id).map(|(_, a)| *a)).collect()
+        }
+
+        /// Keep ticks and greyed-out items in step with the app.
+        pub fn sync(&mut self, s: &MenuState) {
+            if self.last.as_ref() == Some(s) {
+                return;
+            }
+            self.fit.set_checked(s.fit);
+            self.actual.set_checked(!s.fit);
+            self.keyboard.set_checked(s.keyboard);
+            for m in &self.server_items {
+                m.set_enabled(s.connected);
+            }
+            self.connect.set_enabled(!s.connected);
+            self.disconnect.set_enabled(s.connected);
+            self.stop_boot.set_enabled(s.boot_running);
+            self.last = Some(s.clone());
+        }
+    }
+
+    static PENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::{Action, MenuState};
+    pub struct MacMenu;
+    impl MacMenu {
+        pub fn install(_ctx: &eframe::egui::Context, _boot_keys: &[&str]) -> Option<MacMenu> {
+            None
+        }
+        pub fn poll(&mut self) -> Vec<Action> {
+            Vec::new()
+        }
+        pub fn sync(&mut self, _s: &MenuState) {}
+    }
+}
+
+pub use imp::MacMenu;

@@ -1,0 +1,18 @@
+# Builds the Mac download automatically when this app folder is a GitHub
+# repository: push a tag such as v0.1.0 (or run it from the Actions tab), then
+# download the zip from the run's "Artifacts".
+name: package
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+      - run: bash packaging/macos/build-mac.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: CrashCartConsole-mac, path: dist/mac/*.zip }

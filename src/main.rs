@@ -1,0 +1,95 @@
+//! Crash Cart Console: the server's screen in its own window, with the dongle on USB.
+//!
+//! Usage:
+//!   crash-cart-console                 open the console window
+//!   --data-dir <folder>                where usbip.fgz / cc.fc5 live (default: search)
+//!   --quit-after <seconds>             close by itself after this long (for tests)
+//!   --screenshot <file.png>            draw ~120 frames, save the window as PNG, quit
+
+mod console;
+mod files;
+mod macmenu;
+mod proto;
+mod theme;
+mod usbdev;
+
+use eframe::egui;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+struct Args {
+    screenshot: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    quit_after: Option<u64>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { screenshot: None, data_dir: None, quit_after: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
+            "--data-dir" => a.data_dir = it.next().map(PathBuf::from),
+            "--quit-after" | "--serve-seconds" => a.quit_after = it.next().and_then(|v| v.parse().ok()),
+            _ => {}
+        }
+    }
+    a
+}
+
+/// Save an egui picture as a PNG file.
+fn save_png(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    write_png(path, img.size[0] as u32, img.size[1] as u32, &bytes)
+}
+
+/// Write tightly packed RGBA pixels as a PNG file.
+fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(rgba)?;
+    Ok(())
+}
+
+fn main() -> eframe::Result<()> {
+    let args = parse_args();
+    let data_dir = files::find_data_dir(args.data_dir);
+    let quit_at = args.quit_after.map(|s| Instant::now() + Duration::from_secs(s));
+    let screenshot = args.screenshot;
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Crash Cart Console")
+        .with_inner_size([1000.0, 700.0])
+        .with_min_inner_size([640.0, 420.0]);
+    // Our own icon for the Dock while running (otherwise the toolkit shows its default "e").
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/macos/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    // A screenshot run opens without taking focus, so it never gets in the way.
+    if screenshot.is_some() {
+        viewport = viewport.with_active(false);
+    }
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "macos")]
+    if screenshot.is_some() {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_activate_ignoring_other_apps(false);
+        }));
+    }
+
+    eframe::run_native(
+        "Crash Cart Console",
+        options,
+        Box::new(move |cc| {
+            theme::apply_theme(&cc.egui_ctx);
+            Ok(Box::new(console::Console::new(data_dir, screenshot, quit_at)))
+        }),
+    )
+}
