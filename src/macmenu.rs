@@ -35,7 +35,12 @@ pub struct MenuState {
     pub connected: bool,
     pub fit: bool,
     pub keyboard: bool,
+    pub fullscreen: bool,
     pub boot_running: bool,
+    /// Caps / Num / Scroll Lock lights, as the server reports them.
+    pub caps: bool,
+    pub num: bool,
+    pub scroll: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -49,7 +54,9 @@ mod imp {
         items: Vec<(String, Action)>,
         fit: CheckMenuItem,
         actual: CheckMenuItem,
-        keyboard: CheckMenuItem,
+        keyboard: MenuItem,
+        fullscreen: MenuItem,
+        locks: [CheckMenuItem; 3],
         server_items: Vec<MenuItem>,
         connect: MenuItem,
         disconnect: MenuItem,
@@ -70,9 +77,6 @@ mod imp {
             let type_text = item("Type Text on Server…", Action::TypeText, None);
             let ctrl_alt_del = item("Send Ctrl-Alt-Delete", Action::CtrlAltDel, None);
             let win = item("Send Windows Key", Action::WindowsKey, None);
-            let caps = item("Caps Lock", Action::CapsLock, None);
-            let num = item("Num Lock", Action::NumLock, None);
-            let scroll = item("Scroll Lock", Action::ScrollLock, None);
             let auto = item("Auto-Adjust Picture", Action::AutoAdjust, None);
             let replug = item("Reconnect Keyboard and Mouse", Action::ReplugKeyboard, None);
             let connect = item("Connect", Action::Connect, None);
@@ -85,6 +89,7 @@ mod imp {
                 .collect();
             let fullscreen = item("Enter Full Screen", Action::ToggleFullScreen,
                 Some(Accelerator::new(Some(Modifiers::META | Modifiers::CONTROL), Code::KeyF)));
+            let keyboard = item("Show Keyboard", Action::ToggleKeyboard, None);
 
             let mut check = |label: &str, action: Action| {
                 let m = CheckMenuItem::new(label, true, false, None);
@@ -93,7 +98,10 @@ mod imp {
             };
             let fit = check("Fit to Window", Action::FitWindow);
             let actual = check("Actual Size", Action::ActualSize);
-            let keyboard = check("Show Keyboard", Action::ToggleKeyboard);
+            // Ticked while the server's keyboard light is on.
+            let caps = check("Caps Lock", Action::CapsLock);
+            let num = check("Num Lock", Action::NumLock);
+            let scroll = check("Scroll Lock", Action::ScrollLock);
 
             let menu = Menu::new();
             let about = AboutMetadata {
@@ -170,14 +178,31 @@ mod imp {
                 c.request_repaint();
             }));
 
-            let mut server_items = vec![ctrl_alt_del, win, caps, num, scroll, auto, replug, type_text, snapshot];
+            let mut server_items = vec![ctrl_alt_del, win, auto, replug, type_text, snapshot];
             server_items.extend(boot_items);
-            Some(MacMenu { _menu: menu, items, fit, actual, keyboard, server_items, connect, disconnect, stop_boot, last: None })
+            Some(MacMenu {
+                _menu: menu,
+                items,
+                fit,
+                actual,
+                keyboard,
+                fullscreen,
+                locks: [caps, num, scroll],
+                server_items,
+                connect,
+                disconnect,
+                stop_boot,
+                last: None,
+            })
         }
 
         /// What was chosen since the last call.
         pub fn poll(&mut self) -> Vec<Action> {
             let ids = std::mem::take(&mut *PENDING.lock().unwrap());
+            if !ids.is_empty() {
+                // A check item ticks itself when chosen; put every tick back in step next sync.
+                self.last = None;
+            }
             ids.iter().filter_map(|id| self.items.iter().find(|(i, _)| i == id).map(|(_, a)| *a)).collect()
         }
 
@@ -188,9 +213,15 @@ mod imp {
             }
             self.fit.set_checked(s.fit);
             self.actual.set_checked(!s.fit);
-            self.keyboard.set_checked(s.keyboard);
+            // Show/hide and enter/exit items say what choosing them will do.
+            self.keyboard.set_text(if s.keyboard { "Hide Keyboard" } else { "Show Keyboard" });
+            self.fullscreen.set_text(if s.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" });
             for m in &self.server_items {
                 m.set_enabled(s.connected);
+            }
+            for (m, on) in self.locks.iter().zip([s.caps, s.num, s.scroll]) {
+                m.set_enabled(s.connected);
+                m.set_checked(s.connected && on);
             }
             self.connect.set_enabled(!s.connected);
             self.disconnect.set_enabled(s.connected);

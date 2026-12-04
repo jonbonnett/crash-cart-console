@@ -1,16 +1,38 @@
 //! Colours, fonts and control styling that follow Apple's macOS guidelines: the system font
 //! (SF Pro, loaded from macOS itself), system colours for light and dark appearance, the
 //! system blue accent, 13 pt body text, and dark "HUD" panels for controls that float over the
-//! server's picture (like QuickTime Player). Light or dark follows the system unless the person
-//! picks one in Settings (remembered by `files`).
+//! server's picture (like QuickTime Player). Light or dark, and the accent colour, follow the
+//! system settings.
 
-use crate::files;
+use crate::native;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Rounding, Stroke, Vec2};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 static DARK: AtomicBool = AtomicBool::new(true);
 pub fn is_dark() -> bool {
     DARK.load(Ordering::Relaxed)
+}
+
+/// The accent colour from System Settings, packed as 0x01RRGGBB (0 = not known yet).
+static ACCENT: AtomicU32 = AtomicU32::new(0);
+static ACCENT_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn system_accent() -> Option<Color32> {
+    let v = ACCENT.load(Ordering::Relaxed);
+    (v != 0).then(|| rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+/// Read the system accent colour again (cheap, but not every frame). True if it changed.
+fn refresh_accent() -> bool {
+    let mut last = ACCENT_CHECKED.lock().unwrap();
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    let new = native::accent_color().map_or(0, |[r, g, b]| 0x0100_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
+    ACCENT.swap(new, Ordering::Relaxed) != new
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -77,7 +99,7 @@ pub fn tertiary() -> Color32 { pal(is_dark()).tertiary }
 pub fn good() -> Color32 { pal(is_dark()).green }
 pub fn warn() -> Color32 { pal(is_dark()).orange }
 /// The system accent (blue): selections, default buttons, toggled items.
-pub fn accent() -> Color32 { pal(is_dark()).accent }
+pub fn accent() -> Color32 { system_accent().unwrap_or(pal(is_dark()).accent) }
 pub fn alpha(c: Color32, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a) }
 
 /// The letterbox around the server's picture: black, as in QuickTime and Screen Sharing.
@@ -110,7 +132,7 @@ pub fn hud_style(ui: &mut egui::Ui) {
     let v = ui.visuals_mut();
     *v = egui::Visuals::dark();
     v.override_text_color = Some(hud_text());
-    v.selection.bg_fill = rgb(10, 132, 255);
+    v.selection.bg_fill = accent();
     v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     for (w, fill) in [
         (&mut v.widgets.inactive, Color32::TRANSPARENT),
@@ -143,9 +165,10 @@ fn visuals(dark: bool) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0_f32, p.separator);
     v.window_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 10.0), blur: 30.0, spread: 0.0, color: Color32::from_black_alpha(if dark { 120 } else { 50 }) };
     v.popup_shadow = egui::epaint::Shadow { offset: Vec2::new(0.0, 4.0), blur: 14.0, spread: 0.0, color: Color32::from_black_alpha(if dark { 110 } else { 40 }) };
-    v.selection.bg_fill = p.accent;
+    let accent = system_accent().unwrap_or(p.accent);
+    v.selection.bg_fill = accent;
     v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.hyperlink_color = p.accent;
+    v.hyperlink_color = accent;
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Circle;
     v.striped = false;
@@ -191,11 +214,16 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Light and dark looks; which one shows follows the system or the saved choice.
-pub fn apply_theme(ctx: &egui::Context) {
-    install_fonts(ctx);
+fn set_visuals(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
     ctx.set_visuals_of(egui::Theme::Light, visuals(false));
+}
+
+/// Light and dark looks; which one shows follows the system.
+pub fn apply_theme(ctx: &egui::Context) {
+    install_fonts(ctx);
+    refresh_accent();
+    set_visuals(ctx);
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         ctx.style_mut_of(theme, |s| {
             s.spacing.button_padding = Vec2::new(12.0, 3.0);
@@ -214,12 +242,16 @@ pub fn apply_theme(ctx: &egui::Context) {
             s.text_styles.insert(TextStyle::Monospace, FontId::monospace(11.0));
         });
     }
-    ctx.set_theme(files::saved_theme());
+    ctx.set_theme(egui::ThemePreference::System);
 }
 
-/// Called once a frame so the colour helpers match the look on screen.
+/// Called once a frame so the colour helpers match the look on screen, and so a new accent
+/// colour chosen in System Settings shows up within a couple of seconds.
 pub fn follow(ctx: &egui::Context) {
     DARK.store(ctx.style().visuals.dark_mode, Ordering::Relaxed);
+    if refresh_accent() {
+        set_visuals(ctx);
+    }
 }
 
 /// The default ("prominent") push button: accent fill, white label.

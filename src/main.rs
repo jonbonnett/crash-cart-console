@@ -9,6 +9,7 @@
 mod console;
 mod files;
 mod macmenu;
+mod native;
 mod proto;
 mod theme;
 mod usbdev;
