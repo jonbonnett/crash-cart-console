@@ -68,10 +68,11 @@ when you click "Run workflow" on the Actions tab. The zip appears under the run'
 | `src/chrome.rs` | Toolbar, Settings window, keyboard viewer, alerts, empty state |
 | `src/macmenu.rs` | The Mac menu bar |
 | `src/theme.rs` | Colours, fonts and control styles |
+| `src/native.rs` | What the app asks macOS for directly: SF Symbols, alerts, the folder picker, accent colour |
 | `src/proto.rs` | The adapter's protocol and the video tile decoder |
 | `src/usbdev.rs` | The USB connection (commands, replies and video stream) |
 | `src/files.rs` | Support-file lookup and saved preferences |
-| `packaging/macos/` | Build script and app icon |
+| `packaging/macos/` | Build script and app icon (`AppIcon.icon` is the Liquid Glass icon, built when Xcode 26 is installed) |
 | `docs/PROTOCOL.md` | Notes on how the adapter talks over USB |
 
 Run the tests with `cargo test`.

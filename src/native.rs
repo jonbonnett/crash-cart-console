@@ -54,3 +54,104 @@ pub fn choose_folder(message: &str, start: Option<&Path>) -> Option<PathBuf> {
 pub fn choose_folder(_message: &str, _start: Option<&Path>) -> Option<PathBuf> {
     None
 }
+
+/// One of the Mac's SF Symbols, drawn at `point_size` × `scale` pixels: (width, height,
+/// alpha per pixel). The symbol's colour comes from the caller. None when this Mac doesn't
+/// have the symbol (or this isn't a Mac).
+#[cfg(target_os = "macos")]
+pub fn symbol_alpha(name: &str, point_size: f32, scale: f32) -> Option<(usize, usize, Vec<u8>)> {
+    use objc2::rc::Retained;
+    use objc2::AllocAnyThread;
+    use objc2_app_kit::{
+        NSBitmapImageRep, NSCalibratedRGBColorSpace, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+        let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size as f64, NSFontWeightRegular);
+        let image = image.imageWithSymbolConfiguration(&config)?;
+        let size = image.size();
+        let w = (size.width * scale as f64).ceil().max(1.0) as isize;
+        let h = (size.height * scale as f64).ceil().max(1.0) as isize;
+        let rep: Retained<NSBitmapImageRep> = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )?;
+        let gc = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&gc));
+        image.drawInRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w as f64, h as f64)));
+        gc.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        let data = rep.bitmapData();
+        if data.is_null() {
+            return None;
+        }
+        let row = rep.bytesPerRow() as usize;
+        let (w, h) = (w as usize, h as usize);
+        let mut alpha = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                alpha.push(*data.add(y * row + x * 4 + 3));
+            }
+        }
+        Some((w, h, alpha))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn symbol_alpha(_name: &str, _point_size: f32, _scale: f32) -> Option<(usize, usize, Vec<u8>)> {
+    None
+}
+
+/// Whether this system shows real alerts. Elsewhere the app draws its own.
+pub const HAS_ALERTS: bool = cfg!(target_os = "macos");
+
+/// A standard alert with the app's icon, a bold message, details, and buttons from right to
+/// left (the first is the default). Returns the index of the button chosen.
+#[cfg(target_os = "macos")]
+pub fn alert(message: &str, details: &str, buttons: &[&str]) -> Option<usize> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
+    use objc2_foundation::NSString;
+    let mtm = MainThreadMarker::new()?;
+    objc2::rc::autoreleasepool(|_| {
+        let a = NSAlert::new(mtm);
+        a.setMessageText(&NSString::from_str(message));
+        a.setInformativeText(&NSString::from_str(details));
+        for b in buttons {
+            a.addButtonWithTitle(&NSString::from_str(b));
+        }
+        let r = a.runModal();
+        usize::try_from(r - NSAlertFirstButtonReturn).ok().filter(|i| *i < buttons.len())
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn alert(_message: &str, _details: &str, _buttons: &[&str]) -> Option<usize> {
+    None
+}
+
+/// System Settings → Accessibility → Display: (Reduce motion, Reduce transparency).
+#[cfg(target_os = "macos")]
+pub fn display_accommodations() -> (bool, bool) {
+    use objc2_app_kit::NSWorkspace;
+    objc2::rc::autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        (ws.accessibilityDisplayShouldReduceMotion(), ws.accessibilityDisplayShouldReduceTransparency())
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn display_accommodations() -> (bool, bool) {
+    (false, false)
+}

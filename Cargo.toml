@@ -14,16 +14,22 @@ eframe = "0.30"
 png = "0.18"
 nusb = "0.2"
 flate2 = "1"
+# Makes a bold instance of the Mac's variable system font, for headings.
+allsorts = { version = "0.17", default-features = false, features = ["flate2_rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
 muda = { version = "0.17", default-features = false }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSArray"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColor", "NSColorSpace", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication", "NSGraphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSArray", "NSGeometry", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColor", "NSColorSpace", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication", "NSGraphics", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSFontDescriptor", "NSAlert", "NSButton", "NSControl", "NSView", "NSWorkspace", "NSAccessibility", "objc2-core-foundation"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# The font instancer runs once at start-up; keep it quick in development builds too.
+[profile.dev.package.allsorts]
+opt-level = 3

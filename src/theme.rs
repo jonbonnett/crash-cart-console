@@ -17,6 +17,14 @@ pub fn is_dark() -> bool {
 
 /// The accent colour from System Settings, packed as 0x01RRGGBB (0 = not known yet).
 static ACCENT: AtomicU32 = AtomicU32::new(0);
+/// System Settings → Accessibility → Display → Reduce motion / Reduce transparency.
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+static REDUCE_TRANSPARENCY: AtomicBool = AtomicBool::new(false);
+
+/// Move things without sliding them around (Reduce motion is on).
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
 static ACCENT_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn system_accent() -> Option<Color32> {
@@ -24,13 +32,17 @@ fn system_accent() -> Option<Color32> {
     (v != 0).then(|| rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
-/// Read the system accent colour again (cheap, but not every frame). True if it changed.
+/// Read the system accent colour and display accommodations again (cheap, but not every
+/// frame). True if the accent colour changed.
 fn refresh_accent() -> bool {
     let mut last = ACCENT_CHECKED.lock().unwrap();
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
         return false;
     }
     *last = Some(Instant::now());
+    let (motion, transparency) = native::display_accommodations();
+    REDUCE_MOTION.store(motion, Ordering::Relaxed);
+    REDUCE_TRANSPARENCY.store(transparency, Ordering::Relaxed);
     let new = native::accent_color().map_or(0, |[r, g, b]| 0x0100_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32);
     ACCENT.swap(new, Ordering::Relaxed) != new
 }
@@ -91,7 +103,6 @@ pub fn bg() -> Color32 { pal(is_dark()).window }
 #[allow(dead_code)]
 pub fn surface() -> Color32 { pal(is_dark()).content }
 /// Separators and hairlines.
-#[allow(dead_code)]
 pub fn surface2() -> Color32 { pal(is_dark()).separator }
 pub fn text() -> Color32 { pal(is_dark()).label }
 pub fn muted() -> Color32 { pal(is_dark()).secondary }
@@ -107,7 +118,10 @@ pub fn video_bg() -> Color32 { Color32::BLACK }
 
 // Dark heads-up-display material for controls floating over the picture. It's dark in both
 // appearances, as macOS HUD panels are.
-pub fn hud_fill() -> Color32 { Color32::from_rgba_unmultiplied(28, 28, 30, 222) }
+pub fn hud_fill() -> Color32 {
+    let a = if REDUCE_TRANSPARENCY.load(Ordering::Relaxed) { 255 } else { 222 };
+    Color32::from_rgba_unmultiplied(28, 28, 30, a)
+}
 pub fn hud_stroke() -> Color32 { Color32::from_rgba_unmultiplied(255, 255, 255, 28) }
 pub fn hud_text() -> Color32 { Color32::from_rgb(235, 235, 240) }
 pub fn hud_muted() -> Color32 { Color32::from_rgb(160, 160, 166) }
@@ -194,7 +208,43 @@ fn visuals(dark: bool) -> egui::Visuals {
     v
 }
 
+/// The font family for bold text (headings, alert titles), as a macOS "headline".
+fn bold_family() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+/// The system font in bold at this size.
+pub fn bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, bold_family())
+}
+
+/// A bold copy of a variable font (SF Pro is one): its outlines set to the given weight.
+/// None when the font isn't variable or can't be read.
+fn weight_instance(bytes: &[u8], weight: f32) -> Option<Vec<u8>> {
+    use allsorts::binary::read::ReadScope;
+    use allsorts::font_data::FontData as Sorts;
+    use allsorts::tables::variable_fonts::fvar::FvarTable;
+    use allsorts::tables::{Fixed, FontTableProvider};
+    use allsorts::tag;
+    let font = ReadScope::new(bytes).read::<Sorts<'_>>().ok()?;
+    let provider = font.table_provider(0).ok()?;
+    let fvar_data = provider.read_table_data(tag::FVAR).ok()?;
+    let fvar = ReadScope::new(&fvar_data).read::<FvarTable<'_>>().ok()?;
+    let coords: Vec<Fixed> = fvar
+        .axes()
+        .map(|a| {
+            if a.axis_tag == tag::WGHT {
+                Fixed::from(weight.clamp(f32::from(a.min_value), f32::from(a.max_value)))
+            } else {
+                a.default_value
+            }
+        })
+        .collect();
+    allsorts::variations::instance(&provider, &coords).ok().map(|(out, _)| out)
+}
+
 /// Use the Mac's own system font (SF Pro) when it's there; egui's built-in fonts otherwise.
+/// SF Pro comes as one variable font, so its bold is made from it at start-up.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let candidates = [
@@ -202,10 +252,18 @@ fn install_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/SFNSText.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
     ];
+    let mut bold_names = Vec::new();
     if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        if let Some(b) = weight_instance(&bytes, 700.0) {
+            fonts.font_data.insert("system-bold".into(), std::sync::Arc::new(FontData::from_owned(b)));
+            bold_names.push("system-bold".to_string());
+        }
         fonts.font_data.insert("system".into(), std::sync::Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system".into());
     }
+    // Bold falls back to the regular fonts for any character the bold copy lacks.
+    bold_names.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(bold_family(), bold_names);
     let mono = ["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"];
     if let Some(bytes) = mono.iter().find_map(|p| std::fs::read(p).ok()) {
         fonts.font_data.insert("system-mono".into(), std::sync::Arc::new(FontData::from_owned(bytes)));

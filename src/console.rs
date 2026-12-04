@@ -136,6 +136,7 @@ pub struct Console {
     popup: u8,
     popup_rect: Option<Rect>,
     type_button: Option<Rect>,
+    settings_height: f32,
     /// The Settings choices as last written to the preferences file.
     saved_prefs: String,
 }
@@ -221,6 +222,7 @@ impl Console {
             popup: 0,
             popup_rect: None,
             type_button: None,
+            settings_height: 330.0,
             saved_prefs: String::new(),
         }
     }
