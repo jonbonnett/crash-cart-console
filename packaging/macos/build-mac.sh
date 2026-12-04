@@ -97,7 +97,15 @@ cp -R "$APP" "$DMG_DIR/"
 ln -s /Applications "$DMG_DIR/Applications"
 DMG="$OUT/$NAME $VERSION.dmg"
 [ -e "$DMG" ] && mv "$DMG" "$OUT/.old-$$.dmg" && rm "$OUT/.old-$$.dmg"
-hdiutil create -volname "$NAME" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG" >/dev/null
+# macOS 26 and later make disk images with `diskutil image` (hdiutil's create is deprecated
+# there); older Macs, or a failed attempt, use hdiutil.
+if diskutil image --help >/dev/null 2>&1 \
+   && diskutil image create from --format UDZO --volumeName "$NAME" "$DMG_DIR" "$DMG" >/dev/null 2>&1; then
+  :
+else
+  rm -f "$DMG"
+  hdiutil create -volname "$NAME" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG" >/dev/null
+fi
 ZIP="$OUT/CrashCartConsole-mac-$VERSION.zip"
 (cd "$OUT" && ditto -c -k --keepParent "$NAME.app" "$(basename "$ZIP")")
 mv "$WORK" "$OUT/.old-$$" && rm -r "$OUT/.old-$$"
