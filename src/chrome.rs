@@ -534,9 +534,11 @@ impl Console {
                         p.circle_filled(r.rect.center(), 3.5, dot);
                         ui.add_space(2.0);
                         let status = ui.label(RichText::new(words).size(11.5).color(hud_muted()));
-                        // The last message stays readable here after its notice fades.
-                        if !self.message.is_empty() {
-                            status.on_hover_text(&self.message);
+                        // The last message (or why the connection last dropped) stays readable
+                        // here after its notice fades.
+                        let note = if !self.connected() && !self.quiet_note.is_empty() { &self.quiet_note } else { &self.message };
+                        if !note.is_empty() {
+                            status.on_hover_text(note.as_str());
                         }
                         ui.add_space(6.0);
                         ui.separator();

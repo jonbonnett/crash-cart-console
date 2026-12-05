@@ -243,8 +243,11 @@ impl Dongle {
                         }
                         Err(e) => {
                             errors += 1;
+                            // The dongle stops answering for a while when the server
+                            // powers off or restarts. Give up on this connection and let the
+                            // app quietly open it again.
                             if errors > 20 {
-                                gone(format!("USB reply reader stopped: {e}"));
+                                gone(format!("The dongle stopped answering ({e})."));
                                 break;
                             }
                             thread::sleep(Duration::from_millis(100 << errors.min(4)));

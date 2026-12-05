@@ -78,6 +78,9 @@ pub struct Console {
     usb_seen: Vec<usbdev::Seen>,
     toast_text: String,
     toast_at: Instant,
+    /// Why the connection last dropped by itself, shown as the toolbar status's help tag
+    /// rather than as a notice (it happens every time the server restarts).
+    quiet_note: String,
     status_retry: Option<Instant>,
     last_status_poll: Instant,
     // keyboard
@@ -170,6 +173,7 @@ impl Console {
             usb_seen: Vec::new(),
             toast_text: String::new(),
             toast_at: Instant::now(),
+            quiet_note: String::new(),
             status_retry: None,
             last_status_poll: Instant::now(),
             kb_focus: false,
@@ -275,6 +279,7 @@ impl Console {
                 self.open_failures = 0;
                 self.st = DevState { no_video: 99, need_versions: true, ..Default::default() };
                 self.dongle = Some(d);
+                self.quiet_note.clear();
                 self.overlay = Some("Connecting…".into());
                 // Start-up: (Linux mode), versions, status.
                 if cfg!(target_os = "linux") {
@@ -323,7 +328,14 @@ impl Console {
                 DevEvent::Reply(c, a) => self.on_reply(c, &a),
                 DevEvent::Log(t) => self.message = t,
                 DevEvent::Gone(why) => {
+                    // Lost by itself (unplugged, or the server powered off): no notice, just
+                    // go back to looking for it, which the window and toolbar already show.
+                    let note = why.lines().next().unwrap_or("").to_string();
+                    let message = std::mem::take(&mut self.message);
                     self.disconnect(&why);
+                    self.overlay = None;
+                    self.message = message;
+                    self.quiet_note = note;
                     self.auto_connect = true;
                     self.last_scan = Instant::now(); // give it a moment before reconnecting
                 }
@@ -934,7 +946,9 @@ impl Console {
             let bottom = self.vkb_rect.map(|r| r.min.y - 4.0).unwrap_or(avail.max.y);
             // Small notices at the bottom that fade away.
             let age = self.toast_at.elapsed().as_secs_f32();
-            if !self.toast_text.is_empty() && age < 4.0 {
+            // A notice that only repeats the status card's first line isn't shown twice.
+            let repeats_card = self.overlay.as_deref().is_some_and(|o| o.lines().next() == Some(self.toast_text.as_str()));
+            if !self.toast_text.is_empty() && age < 4.0 && !repeats_card {
                 let fade = ((4.0 - age).min(0.5) / 0.5).clamp(0.0, 1.0);
                 let galley = p.layout(self.toast_text.clone(), egui::FontId::proportional(12.5), crate::theme::hud_text().gamma_multiply(fade), 560.0);
                 let r = Rect::from_center_size(Pos2::new(avail.center().x, bottom - 56.0), galley.size() + Vec2::new(28.0, 14.0));
