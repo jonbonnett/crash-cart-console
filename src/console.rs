@@ -56,6 +56,19 @@ struct DevState {
     vmode_text: Option<String>,
 }
 
+/// Steps the app takes, on its own, when the dongle reports a picture size no server sends
+/// (it measured the signal while the server was switching modes). See `check_mode_fix`.
+struct ModeFix {
+    /// The misread mode, as `mode_key` writes it.
+    key: String,
+    /// 0 and 1: reset the video engine; 2: load the FPGA again (what a replug does); 3: give up.
+    step: u8,
+    /// When to take the next step.
+    at: Instant,
+    /// Give up waiting when the picture stays away this long.
+    started: Instant,
+}
+
 pub struct Console {
     decoder: Arc<Mutex<TileDecoder>>,
     dongle: Option<Dongle>,
@@ -80,6 +93,9 @@ pub struct Console {
     toast_at: Instant,
     status_retry: Option<Instant>,
     last_status_poll: Instant,
+    mode_fix: Option<ModeFix>,
+    /// Misread modes the automatic fix couldn't clear, so it isn't tried again and again.
+    mode_fix_gave_up: BTreeSet<String>,
     // keyboard
     kb_focus: bool,
     held: BTreeSet<u8>,
@@ -171,6 +187,8 @@ impl Console {
             toast_at: Instant::now(),
             status_retry: None,
             last_status_poll: Instant::now(),
+            mode_fix: None,
+            mode_fix_gave_up: BTreeSet::new(),
             kb_focus: false,
             held: BTreeSet::new(),
             prev_mods: [false; 4],
@@ -272,6 +290,7 @@ impl Console {
             Ok(d) => {
                 self.open_failures = 0;
                 self.st = DevState { no_video: 99, need_versions: true, ..Default::default() };
+                self.mode_fix = None;
                 self.dongle = Some(d);
                 self.overlay = Some("Connecting…".into());
                 // Start-up: (Linux mode), versions, status.
@@ -345,6 +364,7 @@ impl Console {
                 self.cmd(b's');
             }
         }
+        self.check_mode_fix();
         // FPGA load progress, then the 2 s settle.
         if self.st.fpga_loading {
             if let Some(d) = &self.dongle {
@@ -486,6 +506,9 @@ impl Console {
                 self.decoder.lock().unwrap().mark_all();
             }
         }
+        if s.no_video == 0 {
+            self.watch_mode();
+        }
         self.st.km_okay = s.km_okay;
         self.st.leds = s.leds;
         self.st.kbd_type = Some(s.kbd_type);
@@ -493,6 +516,87 @@ impl Console {
         self.st.fpga_loaded = s.fpga_loaded;
         if self.st.fpga_powered && self.st.need_versions {
             self.cmd(b'v');
+        }
+    }
+
+    /// Called with each status while there's a picture: notices a misread mode (or that one
+    /// has cleared up).
+    fn watch_mode(&mut self) {
+        let key = self.mode_key();
+        if proto::mode_is_plausible(self.st.w, self.st.h, self.st.hz) {
+            if let Some(f) = self.mode_fix.take() {
+                if f.step > 0 {
+                    self.message = format!("Picture size fixed: {} × {} · {} Hz.", self.st.w, self.st.h, self.st.hz);
+                }
+            }
+            return;
+        }
+        if self.mode_fix_gave_up.contains(&key) || self.mode_fix.as_ref().is_some_and(|f| f.key == key) {
+            return;
+        }
+        // Give the server a moment to settle on its mode first: during boot it can switch
+        // several times, and the dongle often catches up by itself.
+        let now = Instant::now();
+        self.mode_fix = Some(ModeFix { key, step: 0, at: now + Duration::from_millis(2000), started: now });
+    }
+
+    /// When the dongle keeps reporting a mode no server sends (e.g. 1600 × 1208 at 63 Hz right
+    /// after Linux takes over the screen), make it measure the signal again, the way unplugging
+    /// and plugging it back in does: first reset its video engine (twice, a few seconds apart),
+    /// then, if that doesn't do it, load its FPGA again. Stops at the first step that works.
+    fn check_mode_fix(&mut self) {
+        let Some(f) = &self.mode_fix else { return };
+        let now = Instant::now();
+        if now < f.at || !self.connected() || self.st.fpga_loading || self.installing_until.is_some() {
+            return;
+        }
+        // Still waiting for the picture (it goes away for a moment after a reset or a reload).
+        if self.st.no_video != 0 || self.mode_key() != f.key {
+            if now.duration_since(f.started) > Duration::from_secs(45) {
+                self.mode_fix = None;
+            }
+            return;
+        }
+        let (key, step) = (f.key.clone(), f.step);
+        let shown = format!("{} × {} · {} Hz", self.st.w, self.st.h, self.st.hz);
+        let next = match step {
+            0 | 1 => {
+                self.message = format!("The dongle reports {shown}, which looks misread. Resetting its video…");
+                self.cmd(b'r');
+                let at = now + Duration::from_millis(500);
+                for m in *b"gis" {
+                    self.scheduled.push((at, vec![m]));
+                }
+                self.decoder.lock().unwrap().mark_all();
+                Some(now + Duration::from_secs(4))
+            }
+            2 => {
+                self.message = format!("The dongle still reports {shown}. Reloading its picture engine…");
+                // What a replug does: the FPGA starts afresh and measures the signal again.
+                self.st.fpga_loaded = false;
+                self.st.no_video = 99;
+                self.st.w = 0;
+                self.st.h = 0;
+                self.st.hz = 0;
+                self.load_fpga();
+                if self.st.fpga_loading { Some(now + Duration::from_secs(6)) } else { None }
+            }
+            _ => None,
+        };
+        match next {
+            Some(at) => {
+                if let Some(f) = &mut self.mode_fix {
+                    f.step = step + 1;
+                    f.at = at;
+                }
+            }
+            None => {
+                self.mode_fix = None;
+                self.mode_fix_gave_up.insert(key);
+                self.message = format!(
+                    "The dongle reports {shown}, which looks misread. If the picture is cut off, unplug the dongle and plug it back in."
+                );
+            }
         }
     }
 

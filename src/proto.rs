@@ -235,6 +235,28 @@ pub fn parse_status(a: &[u8]) -> Option<Status> {
     })
 }
 
+/// Picture sizes that real servers send (VESA/CEA modes). The dongle measures the incoming
+/// signal itself; when a server switches mode while it measures (for example, Linux taking
+/// over the screen during boot), it can latch on to an in-between mode such as 1600x1208 at
+/// 63 Hz and keep it. The picture then shows squeezed and shifted, with an edge cut off, until
+/// the dongle measures again.
+pub const KNOWN_SIZES: &[(u16, u16)] = &[
+    (640, 350), (640, 400), (640, 480), (720, 400), (720, 480), (720, 576), (800, 600),
+    (832, 624), (848, 480), (1024, 600), (1024, 768), (1152, 864), (1152, 870), (1152, 900),
+    (1280, 720), (1280, 768), (1280, 800), (1280, 960), (1280, 1024), (1360, 768), (1366, 768),
+    (1400, 1050), (1440, 900), (1600, 900), (1600, 1200), (1680, 1050), (1792, 1344),
+    (1856, 1392), (1920, 1080), (1920, 1200), (1920, 1440),
+];
+/// Refresh rates those modes use (a measured rate within 1 Hz of one counts).
+pub const KNOWN_HZ: &[u8] = &[50, 56, 60, 67, 70, 72, 75, 85];
+
+/// Whether a mode the dongle reports looks like one a server really sends.
+pub fn mode_is_plausible(w: u16, h: u16, hz: u8) -> bool {
+    let size = KNOWN_SIZES.contains(&(w, h));
+    let rate = KNOWN_HZ.iter().any(|&k| (hz as i32 - k as i32).abs() <= 1);
+    size && rate
+}
+
 pub fn asciiz(b: &[u8]) -> String {
     b.iter().take_while(|c| **c != 0).map(|c| *c as char).collect()
 }
@@ -530,6 +552,16 @@ mod tests {
         assert_eq!(hid_for_char('?'), Some((0x38, true)));
         assert_eq!(hid_for_char('\n'), Some((0x28, false)));
         assert_eq!(hid_for_char('é'), None);
+    }
+
+    #[test]
+    fn spots_misread_modes() {
+        assert!(mode_is_plausible(1920, 1200, 60));
+        assert!(mode_is_plausible(1024, 768, 59));
+        assert!(mode_is_plausible(720, 400, 70));
+        assert!(!mode_is_plausible(1600, 1208, 63));
+        assert!(!mode_is_plausible(1920, 1200, 63));
+        assert!(!mode_is_plausible(1600, 1208, 60));
     }
 
     #[test]
