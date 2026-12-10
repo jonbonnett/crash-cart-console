@@ -1128,9 +1128,11 @@ impl Console {
         card_block(
             ui,
             "USB driver",
-            "Windows only lets this app use the dongle once it has the WinUSB driver. If the dongle is listed below but won't connect, add WinUSB with Zadig: Options → List All Devices, pick the device 152A 8460, choose WinUSB and select Replace Driver (or Install Driver). The vendor's own Windows app may stop working with the dongle afterwards.",
+            "Windows only lets this app use the dongle once it has the WinUSB driver, which is built into Windows. If the dongle is listed below but won't connect: open Device Manager, right-click the dongle (hardware ID VID_152A&PID_8460) and choose Update driver → Browse my computer for drivers → Let me pick from a list. Choose Universal Serial Bus devices, then WinUsb Device, and replug the dongle. This also works on Windows on Arm, where Zadig can't install drivers. The vendor's own Windows app may stop working with the dongle afterwards.",
             |ui| {
-                ui.hyperlink_to(RichText::new("Get Zadig (zadig.akeo.ie)").color(accent_text()), "https://zadig.akeo.ie");
+                if ui.add(push_button("Open Device Manager")).clicked() {
+                    let _ = std::process::Command::new("control.exe").args(["/name", "Microsoft.DeviceManager"]).spawn();
+                }
             },
         );
         card_block(ui, "USB devices", "Everything this PC can see. The dongle shows as 152a:8460; if it isn't listed, try a powered hub or a port on the PC itself.", |ui| {

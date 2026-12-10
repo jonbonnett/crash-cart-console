@@ -45,10 +45,13 @@ cart needed.
   If the vendor's app is in `/Applications` (Mac) or Program Files (Windows), Crash Cart
   Console finds the files on its own. On Windows they can also sit next to the `.exe`.
   Otherwise, choose their folder in Settings → Advanced → Dongle files.
-- **Windows only:** the adapter needs the WinUSB driver, once per PC. Run
-  [Zadig](https://zadig.akeo.ie), choose Options → List All Devices, pick `152A 8460`, choose
-  WinUSB and select Replace Driver. The vendor's own Windows app may not work with the adapter
-  afterwards.
+- **Windows only:** the adapter needs Windows' built-in WinUSB driver, once per PC. In Device
+  Manager, right-click the adapter (hardware ID `VID_152A&PID_8460`) → Update driver → Browse my
+  computer → Let me pick → Universal Serial Bus devices → WinUsb Device. This works on Windows
+  on Arm too, where [Zadig](https://zadig.akeo.ie) can't install drivers; on x64 Zadig also
+  works (Options → List All Devices, `152A 8460`, WinUSB, Replace Driver). The vendor's own
+  Windows app may not work with the adapter afterwards. Full steps are in
+  `packaging/windows/README.txt`.
 
 ## Building
 

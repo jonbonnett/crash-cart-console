@@ -2,7 +2,8 @@ Crash Cart Console for Windows
 ==============================
 
 A portable app: there's nothing to install. Keep "Crash Cart Console.exe" anywhere, even
-on a USB stick, and double-click it. Windows 10 or 11 (x64; Windows 11 on Arm runs it too).
+on a USB stick, and double-click it. Windows 10 or 11. Use the arm64 download on Windows on Arm PCs (Snapdragon, Surface Pro X
+and similar) and the x64 one everywhere else.
 
 The first time you open it, Windows SmartScreen may say it "protected your PC", because the
 app isn't signed. Select "More info", then "Run anyway".
@@ -13,11 +14,23 @@ app isn't signed. Select "More info", then "Run anyway".
    choose their folder in Settings > Advanced > Dongle files.
 
 2. The USB driver (once per PC)
-   Windows only lets this app use the dongle once it has the WinUSB driver:
-   - Download Zadig from https://zadig.akeo.ie and run it.
-   - Choose Options > List All Devices, and pick the device with USB ID 152A 8460.
-   - Choose WinUSB as the driver and select Replace Driver (or Install Driver).
-   The vendor's own Windows app may not work with the dongle after this.
+   Windows only lets this app use the dongle once it has the WinUSB driver. WinUSB is part
+   of Windows, so nothing needs downloading:
+   - Plug in the dongle, right-click Start and open Device Manager.
+   - Find the dongle (USB ID 152A 8460; it may be under "Other devices", "Universal Serial
+     Bus controllers" or under the vendor's name). To check, open it and look at Details >
+     Hardware Ids for VID_152A&PID_8460.
+   - Right-click it > Update driver > Browse my computer for drivers > Let me pick from a
+     list of available drivers on my computer.
+   - Choose "Universal Serial Bus devices" (untick "Show compatible hardware" if needed),
+     then on the left "WinUsb Device" and on the right "WinUsb Device", and Next. Accept the
+     warning.
+   - Unplug and replug the dongle.
+   This works on every Windows 10/11 PC, including Windows on Arm, where Zadig can't install
+   drivers. On x64 PCs Zadig (https://zadig.akeo.ie) also works: Options > List All Devices,
+   pick 152A 8460, WinUSB, Replace Driver.
+   The vendor's own Windows app may not work with the dongle after this. To go back, open
+   the dongle in Device Manager and choose Uninstall device, then replug it.
 
 3. Use
    Plug the dongle into the server's VGA and USB ports and into this PC; the server's screen

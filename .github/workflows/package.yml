@@ -22,8 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { targets: "x86_64-pc-windows-msvc" }
+        with: { targets: "x86_64-pc-windows-msvc,aarch64-pc-windows-msvc" }
       - run: cargo test --target x86_64-pc-windows-msvc
-      - run: pwsh -File packaging/windows/build-windows.ps1
+      - run: pwsh -File packaging/windows/build-windows.ps1 -Arch x64
+      - run: pwsh -File packaging/windows/build-windows.ps1 -Arch arm64
       - uses: actions/upload-artifact@v4
-        with: { name: CrashCartConsole-windows, path: dist/windows/*.zip }
+        with: { name: CrashCartConsole-windows-x64, path: dist/windows/x64/*.zip }
+      - uses: actions/upload-artifact@v4
+        with: { name: CrashCartConsole-windows-arm64, path: dist/windows/arm64/*.zip }
