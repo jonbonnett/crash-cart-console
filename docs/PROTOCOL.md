@@ -152,3 +152,14 @@ is treated as bogus and dropped. (`adapter.rxHandler`)
 - Toolbar: floating HUD with icon buttons and help tags. Settings: its own window with General,
   Picture and Advanced tabs. Keyboard viewer: HUD panel with a close button at its top left.
   Firmware question: a Mac-style alert.
+
+## Misread video modes
+- If the server switches mode while the dongle is measuring it (e.g. Linux taking over the
+  screen during boot), the dongle can latch an in-between mode such as 1600x1208 at 63 Hz
+  and keep reporting it with noVideo 0. The picture is then squeezed and shifted with an
+  edge cut off, until the dongle is unplugged and plugged back in.
+- The app checks each reported mode against common VESA/CEA sizes and refresh rates
+  (`proto::mode_is_plausible`). When a mode looks misread for 2 s, it sends `r` (video
+  engine reset, then `g`, `i`, `s`), up to twice 4 s apart; if the mode is still misread it
+  loads the FPGA again (what a replug does). It stops at the first step that gives a normal
+  mode and gives up on that mode after the reload, with a message.
