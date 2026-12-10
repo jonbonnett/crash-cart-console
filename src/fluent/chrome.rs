@@ -479,7 +479,7 @@ impl Console {
         }
         let on = self.connected();
         let r = egui::Area::new(egui::Id::new("bar"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 12.0 - (1.0 - a) * 12.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, if fl::reduce_motion() { 12.0 } else { 12.0 - (1.0 - a) * 12.0 }))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.set_opacity(a);
@@ -490,7 +490,13 @@ impl Console {
                         ui.add_space(8.0);
                         let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 36.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, dot);
-                        ui.label(RichText::new(words).font(caption()).color(muted()));
+                        let status = ui.label(RichText::new(words).font(caption()).color(muted()));
+                        // The last message (or why the connection last dropped) stays readable
+                        // here after its notice fades.
+                        let note = if !self.connected() && !self.quiet_note.is_empty() { &self.quiet_note } else { &self.message };
+                        if !note.is_empty() {
+                            status.on_hover_text(note.as_str());
+                        }
                         ui.add_space(4.0);
                         bar_separator(ui);
                         if let Some((_, _, _, label)) = self.repeat.clone() {
@@ -750,8 +756,13 @@ impl Console {
         let screen_w = ctx.screen_rect().width();
         let unit = ((screen_w - 80.0) / 19.0).clamp(24.0, 36.0);
         let gap = 4.0;
+        // A panel people can drag out of the way of the picture.
+        let screen = ctx.screen_rect();
         let r = egui::Area::new(egui::Id::new("vkb"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -12.0))
+            .pivot(Align2::CENTER_BOTTOM)
+            .default_pos(Pos2::new(screen.center().x, screen.max.y - 12.0))
+            .movable(true)
+            .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 flyout_frame().inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {

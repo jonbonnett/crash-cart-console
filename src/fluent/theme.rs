@@ -26,6 +26,17 @@ pub fn is_dark() -> bool {
     DARK.load(Ordering::Relaxed)
 }
 
+/// Settings → Accessibility → Visual effects: animation effects off / transparency effects off.
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+static REDUCE_TRANSPARENCY: AtomicBool = AtomicBool::new(false);
+/// True when Windows' animation effects are off: things appear without sliding.
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
+fn reduce_transparency() -> bool {
+    REDUCE_TRANSPARENCY.load(Ordering::Relaxed)
+}
+
 /// Windows' accent shades (lightest first), read from the registry every couple of seconds.
 static ACCENT: Mutex<Option<[[u8; 3]; 7]>> = Mutex::new(None);
 static ACCENT_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -37,6 +48,9 @@ fn refresh_accent() -> bool {
         return false;
     }
     *last = Some(Instant::now());
+    let (motion, transparency) = native::display_accommodations();
+    REDUCE_MOTION.store(motion, Ordering::Relaxed);
+    REDUCE_TRANSPARENCY.store(transparency, Ordering::Relaxed);
     let new = native::accent_palette();
     let mut cur = ACCENT.lock().unwrap();
     let changed = *cur != new;
@@ -178,7 +192,8 @@ pub fn video_bg() -> Color32 { Color32::BLACK }
 
 // Notices drawn over the server's picture use a dark surface in both themes, so they stay
 // readable over any picture (like the Windows volume and media flyouts over video).
-pub fn hud_fill() -> Color32 { Color32::from_rgba_unmultiplied(32, 32, 32, 235) }
+/// Solid when Windows' transparency effects are off.
+pub fn hud_fill() -> Color32 { Color32::from_rgba_unmultiplied(32, 32, 32, if reduce_transparency() { 255 } else { 235 }) }
 pub fn hud_stroke() -> Color32 { white(24) }
 pub fn hud_text() -> Color32 { Color32::WHITE }
 pub fn hud_muted() -> Color32 { rgb(206, 206, 206) }

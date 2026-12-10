@@ -36,17 +36,25 @@ impl Console {
         format!("{}x{}@{}", self.st.w, self.st.h, self.st.hz)
     }
 
-    /// The window title names the server's screen mode, like a document title. A Mac puts the
-    /// app's name first; Windows puts the document first, then " - " and the app's name.
+    /// The window title says what the window shows: the server's screen mode, like a
+    /// document's name. A Mac leaves out the app's name, which its menu bar already shows;
+    /// Windows puts the app's name after the document's, as "Document - App".
     pub(super) fn update_title(&mut self, ctx: &egui::Context) {
-        let t = if self.connected() && self.st.no_video == 0 && self.st.w > 0 {
-            if cfg!(windows) {
-                format!("{}×{} - Crash Cart Console", self.st.w, self.st.h)
+        let live = self.connected() && self.st.no_video == 0 && self.st.w > 0;
+        let t = if cfg!(any(windows, feature = "fluent-preview")) {
+            if live {
+                format!("{}×{} · {} Hz - Crash Cart Console", self.st.w, self.st.h, self.st.hz)
             } else {
-                format!("Crash Cart Console — {}×{}", self.st.w, self.st.h)
+                "Crash Cart Console".to_string()
             }
+        } else if live {
+            format!("{}×{} · {} Hz", self.st.w, self.st.h, self.st.hz)
+        } else if self.connected() {
+            "Starting the Picture…".to_string()
+        } else if self.auto_connect {
+            "Looking for the Dongle…".to_string()
         } else {
-            "Crash Cart Console".to_string()
+            "Not Connected".to_string()
         };
         if t != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));

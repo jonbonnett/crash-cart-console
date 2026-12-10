@@ -100,12 +100,12 @@ the run's **Artifacts**.
 | `src/fluent/chrome.rs` | Windows: command bar and menu, flyouts, Settings, dialog, empty state |
 | `src/fluent/theme.rs` | Windows: Fluent 2 colours, type, spacing, shapes, icons |
 | `src/winkeys.rs` | Windows: sends every key (Windows key, Alt+Tab…) to the server |
-| `src/native.rs` | System colour, folder picker and Pictures folder (Mac and Windows) |
+| `src/native.rs` | What the app asks the system for: SF Symbols, alerts, accent colour, folder picker (Mac); accent colour, folder picker, Pictures folder (Windows) |
 | `src/platform.rs` | Words that differ between Mac and Windows |
 | `src/proto.rs` | The adapter's protocol and the video tile decoder |
 | `src/usbdev.rs` | The USB connection (commands, replies and video stream) |
 | `src/files.rs` | Support-file lookup and saved preferences |
-| `packaging/macos/` | Mac build script and app icon |
+| `packaging/macos/` | Mac build script and app icon (`AppIcon.icon` is the Liquid Glass icon, built when Xcode 26 is installed) |
 | `packaging/windows/` | Windows build script, icon, manifest and read-me |
 | `build.rs` | Puts the icon, version and manifest into the Windows `.exe` |
 | `docs/PROTOCOL.md` | Notes on how the adapter talks over USB |
