@@ -577,6 +577,9 @@ impl Console {
                     .width(90.0)
                     .selected_text(REPEAT_KEYS[this.repeat_key].0)
                     .show_ui(ui, |ui| {
+                        // egui draws the menu's frame with the HUD's dark fill but lays out its
+                        // items with the app's own (light) theme; restyle them to match.
+                        hud_style(ui);
                         for (i, (n, _)) in REPEAT_KEYS.iter().enumerate() {
                             ui.selectable_value(&mut this.repeat_key, i, *n);
                         }
