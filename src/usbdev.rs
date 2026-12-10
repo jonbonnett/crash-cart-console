@@ -17,6 +17,14 @@ const VIDEO_READ: usize = 0xA0000;
 /// Reads kept waiting on the dongle, so it never has to pause while one is handed back.
 const VIDEO_QUEUE: usize = 4;
 
+/// Extra advice when the dongle is found but can't be opened. Windows only lets apps like this
+/// one use a USB device that has the WinUSB driver.
+pub const DRIVER_HINT: &str = if cfg!(windows) {
+    "\nOn Windows the dongle needs the WinUSB driver: Settings → Advanced explains how to add it."
+} else {
+    ""
+};
+
 /// Called from the USB threads to have the window redraw now.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 

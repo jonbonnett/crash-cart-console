@@ -1,6 +1,7 @@
-# Builds the Mac download automatically when this app folder is a GitHub
-# repository: push a tag such as v0.1.0 (or run it from the Actions tab), then
-# download the zip from the run's "Artifacts".
+# Builds the downloads automatically: push a tag such as v2.1.0 (or run it from the Actions
+# tab), then download the zips from the run's "Artifacts".
+#   mac:     the Mac app (universal), zipped
+#   windows: the portable Windows app (one .exe, nothing to install), zipped
 name: package
 on:
   workflow_dispatch:
@@ -16,3 +17,13 @@ jobs:
       - run: bash packaging/macos/build-mac.sh
       - uses: actions/upload-artifact@v4
         with: { name: CrashCartConsole-mac, path: dist/mac/*.zip }
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "x86_64-pc-windows-msvc" }
+      - run: cargo test --target x86_64-pc-windows-msvc
+      - run: pwsh -File packaging/windows/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: CrashCartConsole-windows, path: dist/windows/*.zip }

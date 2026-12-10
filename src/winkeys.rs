@@ -1,0 +1,270 @@
+//! Windows only: while the server has the keyboard, every key goes to the server, including
+//! the Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc and Alt+F4, which Windows would otherwise act on
+//! itself. This is what Remote Desktop does when it's set to send Windows key combinations to
+//! the remote PC. (Ctrl+Alt+Del always stays with Windows; the toolbar has a button for it.)
+//!
+//! A low-level keyboard hook sees each key before Windows does. It runs on a thread of its own,
+//! hands the keys over as USB key codes, and wakes the window.
+
+use eframe::egui;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, SetWindowsHookExW, HC_ACTION,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+};
+
+/// True while keys should go to the server.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True once the hook is in place.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Keys caught since the window last took them: (USB key code, pressed).
+static KEYS: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+/// Put the hook in place (once). Keys only go to the server after `set_active(true)`.
+pub fn start(ctx: &egui::Context) {
+    if CTX.set(ctx.clone()).is_err() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("keyboard hook".into())
+        .spawn(|| unsafe {
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), std::ptr::null_mut(), 0);
+            if hook.is_null() {
+                return;
+            }
+            RUNNING.store(true, Ordering::SeqCst);
+            // The hook is called from this thread's message loop.
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            RUNNING.store(false, Ordering::SeqCst);
+        })
+        .ok();
+}
+
+/// Whether the hook is in place (if not, the app falls back to the window's own key events).
+pub fn running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+/// Send keys to the server (true) or leave them with Windows (false).
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::SeqCst);
+}
+
+/// The keys caught since the last call.
+pub fn take() -> Vec<(u8, bool)> {
+    std::mem::take(&mut *KEYS.lock().unwrap())
+}
+
+/// Whether the window in front belongs to this app.
+unsafe fn ours_in_front() -> bool {
+    let w = GetForegroundWindow();
+    if w.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    pid == GetCurrentProcessId()
+}
+
+unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) && ours_in_front() {
+        let k = &*(lparam as *const KBDLLHOOKSTRUCT);
+        // Keys typed by other programs (on-screen keyboards, automation) are left alone.
+        if k.flags & LLKHF_INJECTED == 0 {
+            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            match usage_for(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED != 0) {
+                Some(Some(u)) => {
+                    KEYS.lock().unwrap().push((u, down));
+                    if let Some(ctx) = CTX.get() {
+                        ctx.request_repaint();
+                    }
+                    return 1;
+                }
+                // A key Windows makes up (e.g. the Ctrl it adds to AltGr): swallow it.
+                Some(None) => return 1,
+                // Keys the server has no use for (media keys and the like) stay with Windows.
+                None => {}
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+/// The USB key code (HID usage) for a key, from its virtual-key code and scan code.
+/// `Some(None)` means "swallow it, send nothing"; `None` means "not ours, let Windows have it".
+fn usage_for(vk: u32, scan: u32, extended: bool) -> Option<Option<u8>> {
+    // AltGr arrives as a made-up left Ctrl (scan code 0x21D) followed by right Alt.
+    if scan & 0x200 != 0 {
+        return Some(None);
+    }
+    // The extra left Shift that Windows adds around some extended keys (arrows with Num Lock
+    // on, Print Screen): it comes flagged as extended, which the real left Shift never is.
+    if extended && scan & 0xFF == 0x2A {
+        return Some(None);
+    }
+    // Modifiers and a few odd keys are clearer by their virtual-key code.
+    let by_vk = match vk {
+        0xA0 => Some(0xE1), // left Shift
+        0xA1 => Some(0xE5), // right Shift
+        0xA2 => Some(0xE0), // left Ctrl
+        0xA3 => Some(0xE4), // right Ctrl
+        0xA4 => Some(0xE2), // left Alt
+        0xA5 => Some(0xE6), // right Alt
+        0x5B => Some(0xE3), // left Windows key
+        0x5C => Some(0xE7), // right Windows key
+        0x5D => Some(0x65), // Menu (application) key
+        0x90 => Some(0x53), // Num Lock
+        0x13 => Some(0x48), // Pause
+        0x2C => Some(0x46), // Print Screen
+        _ => None,
+    };
+    if let Some(u) = by_vk {
+        return Some(Some(u));
+    }
+    let mut scan = scan & 0xFF;
+    let mut extended = extended;
+    if scan == 0 {
+        // No scan code given: work it out from the virtual key.
+        let sc = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+        scan = sc & 0xFF;
+        extended = sc & 0xFF00 == 0xE000;
+    }
+    usage_for_scan(scan, extended).map(Some)
+}
+
+/// Scan code (set 1, as Windows reports it) to USB key code.
+fn usage_for_scan(scan: u32, extended: bool) -> Option<u8> {
+    if extended {
+        return Some(match scan {
+            0x1C => 0x58, // keypad Enter
+            0x1D => 0xE4, // right Ctrl
+            0x35 => 0x54, // keypad /
+            0x37 => 0x46, // Print Screen
+            0x38 => 0xE6, // right Alt
+            0x46 => 0x48, // Ctrl+Break
+            0x47 => 0x4A, // Home
+            0x48 => 0x52, // Up
+            0x49 => 0x4B, // Page Up
+            0x4B => 0x50, // Left
+            0x4D => 0x4F, // Right
+            0x4F => 0x4D, // End
+            0x50 => 0x51, // Down
+            0x51 => 0x4E, // Page Down
+            0x52 => 0x49, // Insert
+            0x53 => 0x4C, // Delete
+            0x5B => 0xE3, // left Windows key
+            0x5C => 0xE7, // right Windows key
+            0x5D => 0x65, // Menu key
+            0x5E => 0x66, // Power
+            _ => return None,
+        });
+    }
+    Some(match scan {
+        0x01 => 0x29, // Esc
+        0x02..=0x0A => 0x1E + (scan - 0x02) as u8, // 1 to 9
+        0x0B => 0x27, // 0
+        0x0C => 0x2D, // -
+        0x0D => 0x2E, // =
+        0x0E => 0x2A, // Backspace
+        0x0F => 0x2B, // Tab
+        0x10 => 0x14, // Q
+        0x11 => 0x1A, // W
+        0x12 => 0x08, // E
+        0x13 => 0x15, // R
+        0x14 => 0x17, // T
+        0x15 => 0x1C, // Y
+        0x16 => 0x18, // U
+        0x17 => 0x0C, // I
+        0x18 => 0x12, // O
+        0x19 => 0x13, // P
+        0x1A => 0x2F, // [
+        0x1B => 0x30, // ]
+        0x1C => 0x28, // Enter
+        0x1D => 0xE0, // left Ctrl
+        0x1E => 0x04, // A
+        0x1F => 0x16, // S
+        0x20 => 0x07, // D
+        0x21 => 0x09, // F
+        0x22 => 0x0A, // G
+        0x23 => 0x0B, // H
+        0x24 => 0x0D, // J
+        0x25 => 0x0E, // K
+        0x26 => 0x0F, // L
+        0x27 => 0x33, // ;
+        0x28 => 0x34, // '
+        0x29 => 0x35, // `
+        0x2A => 0xE1, // left Shift
+        0x2B => 0x31, // backslash
+        0x2C => 0x1D, // Z
+        0x2D => 0x1B, // X
+        0x2E => 0x06, // C
+        0x2F => 0x19, // V
+        0x30 => 0x05, // B
+        0x31 => 0x11, // N
+        0x32 => 0x10, // M
+        0x33 => 0x36, // ,
+        0x34 => 0x37, // .
+        0x35 => 0x38, // /
+        0x36 => 0xE5, // right Shift
+        0x37 => 0x55, // keypad *
+        0x38 => 0xE2, // left Alt
+        0x39 => 0x2C, // Space
+        0x3A => 0x39, // Caps Lock
+        0x3B..=0x44 => 0x3A + (scan - 0x3B) as u8, // F1 to F10
+        0x45 => 0x53, // Num Lock
+        0x46 => 0x47, // Scroll Lock
+        0x47 => 0x5F, // keypad 7
+        0x48 => 0x60, // keypad 8
+        0x49 => 0x61, // keypad 9
+        0x4A => 0x56, // keypad -
+        0x4B => 0x5C, // keypad 4
+        0x4C => 0x5D, // keypad 5
+        0x4D => 0x5E, // keypad 6
+        0x4E => 0x57, // keypad +
+        0x4F => 0x59, // keypad 1
+        0x50 => 0x5A, // keypad 2
+        0x51 => 0x5B, // keypad 3
+        0x52 => 0x62, // keypad 0
+        0x53 => 0x63, // keypad .
+        0x56 => 0x64, // the extra key beside left Shift on European keyboards
+        0x57 => 0x44, // F11
+        0x58 => 0x45, // F12
+        0x70 => 0x88, // Japanese Katakana/Hiragana
+        0x73 => 0x87, // Japanese Ro
+        0x79 => 0x8A, // Japanese Henkan
+        0x7B => 0x8B, // Japanese Muhenkan
+        0x7D => 0x89, // Japanese Yen
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_digits_and_arrows() {
+        assert_eq!(usage_for_scan(0x1E, false), Some(0x04)); // A
+        assert_eq!(usage_for_scan(0x2C, false), Some(0x1D)); // Z
+        assert_eq!(usage_for_scan(0x02, false), Some(0x1E)); // 1
+        assert_eq!(usage_for_scan(0x0B, false), Some(0x27)); // 0
+        assert_eq!(usage_for_scan(0x3B, false), Some(0x3A)); // F1
+        assert_eq!(usage_for_scan(0x44, false), Some(0x43)); // F10
+        assert_eq!(usage_for_scan(0x48, true), Some(0x52)); // Up
+        assert_eq!(usage_for_scan(0x48, false), Some(0x60)); // keypad 8
+    }
+
+    #[test]
+    fn windows_key_and_altgr() {
+        assert_eq!(usage_for(0x5B, 0x5B, true), Some(Some(0xE3)));
+        assert_eq!(usage_for(0xA2, 0x21D, false), Some(None));
+        assert_eq!(usage_for(0xA0, 0x2A, false), Some(Some(0xE1))); // left Shift
+        assert_eq!(usage_for(0xA0, 0x2A, true), Some(None)); // the made-up Shift
+    }
+}

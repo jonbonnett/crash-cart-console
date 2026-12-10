@@ -1,8 +1,9 @@
 # Crash Cart Console
 
-A Mac app for USB crash cart adapters (USB id `152a:8460`). Plug the adapter into a server's
-VGA and USB ports and into your Mac, and the server's screen appears in a window. Your
-keyboard and mouse then control the server. No monitor or keyboard cart needed.
+A Mac app and a portable Windows app for USB crash cart adapters (USB id `152a:8460`). Plug
+the adapter into a server's VGA and USB ports and into your computer, and the server's screen
+appears in a window. Your keyboard and mouse then control the server. No monitor or keyboard
+cart needed.
 
 ![One-Tap Key menu](docs/screenshots/one-tap-key.png)
 
@@ -10,9 +11,10 @@ keyboard and mouse then control the server. No monitor or keyboard cart needed.
 
 - **Fast video.** Only the parts of the screen that change are redrawn, and the window redraws
   as soon as new video arrives.
-- **Keyboard and mouse.** Click the picture to type on the server. ⌘ is sent as the Windows
-  key, and left Control-Option-Shift lets go of the keyboard and mouse. Absolute and relative
-  mouse modes are available.
+- **Keyboard and mouse.** Click the picture to type on the server. On a Mac, ⌘ is sent as the
+  Windows key, and left Control-Option-Shift lets go of the keyboard and mouse. On Windows,
+  every key goes to the server (the Windows key and Alt+Tab included), and Ctrl+Alt+Shift
+  lets go. Absolute and relative mouse modes are available.
 - **One-Tap Key.** Keeps tapping F1, F2, F11, F12, Del and other keys while the server
   starts, to reach its setup or boot menu.
 - **Type Text on Server.** Paste a password or command, and the app types it.
@@ -21,6 +23,10 @@ keyboard and mouse then control the server. No monitor or keyboard cart needed.
   noise filter, and sharp 1:1 pixels at 100%.
 - **A Mac app** that follows Apple's Human Interface Guidelines: a full menu bar, Settings
   (⌘,), the system font and colours, and light and dark mode.
+- **A Windows app** that follows Microsoft's Fluent 2 design: a command bar with a "See more"
+  menu, Windows 11-style Settings (Ctrl+,), Segoe UI Variable and Fluent icons, your accent
+  colour, light and dark themes, and F11 for full screen. It's one portable `.exe`: nothing to
+  install.
 
 | Settings (dark) | Settings (light) | On-screen keyboard |
 |---|---|---|
@@ -28,15 +34,21 @@ keyboard and mouse then control the server. No monitor or keyboard cart needed.
 
 ## Requirements
 
-- macOS 11 or later, Apple silicon or Intel.
+- macOS 11 or later (Apple silicon or Intel), or Windows 10 or 11 (x64; Windows 11 on Arm runs
+  it too).
 - A USB crash cart adapter that shows up as `152a:8460`.
 - The adapter's support files, which come with the vendor's own app and are **not included
   here**:
   - `usbip.fgz` (required: the adapter loads it each time it starts)
   - `cc.fc5` (optional: used to check the adapter's firmware)
 
-  If the vendor's app is in `/Applications`, Crash Cart Console finds the files on its own.
+  If the vendor's app is in `/Applications` (Mac) or Program Files (Windows), Crash Cart
+  Console finds the files on its own. On Windows they can also sit next to the `.exe`.
   Otherwise, choose their folder in Settings → Advanced → Dongle files.
+- **Windows only:** the adapter needs the WinUSB driver, once per PC. Run
+  [Zadig](https://zadig.akeo.ie), choose Options → List All Devices, pick `152A 8460`, choose
+  WinUSB and select Replace Driver. The vendor's own Windows app may not work with the adapter
+  afterwards.
 
 ## Building
 
@@ -51,13 +63,29 @@ and drag **Crash Cart Console** into Applications. The app isn't signed with an 
 developer ID, so the first time you open it, right-click the app in Applications and choose
 **Open**.
 
-For a quick development run, use `cargo run`.
+For a quick development run, use `cargo run`. To see the Windows look on a Mac, use
+`cargo run --features fluent-preview`.
+
+### Windows
+
+You need [Rust](https://rustup.rs) with the Visual Studio C++ build tools it asks for. Then
+run, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1
+```
+
+The script builds `Crash Cart Console.exe` and a zip in `dist\windows\`. The `.exe` is the
+whole app, with its icon and the C runtime built in, so it runs from anywhere, a USB stick
+included. It isn't signed, so the first time you open it, Windows SmartScreen may stop it:
+select **More info**, then **Run anyway**. Settings are kept next to the `.exe` when that
+folder can be written to, otherwise in `%APPDATA%\Crash Cart Console`.
 
 ### Building on GitHub
 
-`.github/workflows/package.yml` builds the Mac zip when you push a tag such as `v2.0.0`, or
-when you click "Run workflow" on the Actions tab. The zip appears under the run's
-**Artifacts**.
+`.github/workflows/package.yml` builds the Mac zip and the Windows zip when you push a tag
+such as `v2.0.0`, or when you click "Run workflow" on the Actions tab. The zips appear under
+the run's **Artifacts**.
 
 ## Project layout
 
@@ -65,19 +93,35 @@ when you click "Run workflow" on the Actions tab. The zip appears under the run'
 |---|---|
 | `src/main.rs` | Starts the app and handles the command-line options |
 | `src/console.rs` | The main window: video, keyboard and mouse, the connection logic |
-| `src/chrome.rs` | Toolbar, Settings window, keyboard viewer, alerts, empty state |
-| `src/macmenu.rs` | The Mac menu bar |
-| `src/theme.rs` | Colours, fonts and control styles |
+| `src/commands.rs` | What each command does, the window title, saved choices (shared) |
+| `src/chrome.rs` | Mac: toolbar, Settings window, keyboard viewer, alerts, empty state |
+| `src/theme.rs` | Mac: colours, fonts and control styles (Apple's guidelines) |
+| `src/macmenu.rs` | Mac: the menu bar |
+| `src/fluent/chrome.rs` | Windows: command bar and menu, flyouts, Settings, dialog, empty state |
+| `src/fluent/theme.rs` | Windows: Fluent 2 colours, type, spacing, shapes, icons |
+| `src/winkeys.rs` | Windows: sends every key (Windows key, Alt+Tab…) to the server |
+| `src/native.rs` | System colour, folder picker and Pictures folder (Mac and Windows) |
+| `src/platform.rs` | Words that differ between Mac and Windows |
 | `src/proto.rs` | The adapter's protocol and the video tile decoder |
 | `src/usbdev.rs` | The USB connection (commands, replies and video stream) |
 | `src/files.rs` | Support-file lookup and saved preferences |
-| `packaging/macos/` | Build script and app icon |
+| `packaging/macos/` | Mac build script and app icon |
+| `packaging/windows/` | Windows build script, icon, manifest and read-me |
+| `build.rs` | Puts the icon, version and manifest into the Windows `.exe` |
 | `docs/PROTOCOL.md` | Notes on how the adapter talks over USB |
 
 Run the tests with `cargo test`.
+
+## Platform code
+
+There's one `main` branch for both systems. Shared code (protocol, video, USB, commands)
+stays shared; what differs is behind `#[cfg(windows)]` or `#[cfg(target_os = "macos")]`, and
+each system has its own chrome and theme. Make changes on short-lived branches and merge them
+by pull request, so a fix lands for both systems at once.
 
 ## Notes
 
 This project isn't affiliated with or endorsed by the adapter's manufacturer. It was written
 for interoperability with hardware the author owns. Don't redistribute the vendor's support
-files unless you're allowed to.
+files unless you're allowed to. The Windows app's icons are from Microsoft's
+[Fluent System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT licence).

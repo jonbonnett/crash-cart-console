@@ -1,15 +1,20 @@
-//! The console window: the server's screen and the logic behind the controls. The Mac-style
-//! chrome (toolbar, Settings window, keyboard viewer, alerts) is in `chrome`, the menu bar in
-//! `macmenu`, the dongle's protocol in `proto` and the USB link in `usbdev`.
+//! The console window: the server's screen and the logic behind the controls. The chrome
+//! (toolbar, Settings window, keyboard viewer, alerts) is in `chrome`: the Mac look in
+//! `chrome.rs`, the Windows (Fluent 2) look in `fluent/chrome.rs`. What the commands do is in
+//! `commands`, the Mac menu bar in `macmenu`, the dongle's protocol in `proto` and the USB link
+//! in `usbdev`.
 
-#[path = "chrome.rs"]
+#[cfg_attr(not(any(windows, feature = "fluent-preview")), path = "chrome.rs")]
+#[cfg_attr(any(windows, feature = "fluent-preview"), path = "fluent/chrome.rs")]
 mod chrome;
+#[path = "commands.rs"]
+mod commands;
 
 use crate::proto::{self, Status, TileDecoder, FB_H, FB_W};
 use crate::files;
 use crate::macmenu::MacMenu;
 use crate::theme::{accent, alpha, bg, good, muted, text, warn};
-use chrome::SettingsTab;
+use commands::SettingsTab;
 use crate::usbdev::{self, DevEvent, Dongle};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,7 +252,10 @@ impl Console {
             if by_hand {
                 let why = match other {
                     Some(l) => format!("Found a device from the same maker, but not the crash cart dongle:\n{l}"),
-                    None => "No dongle found. Check both cables. On a USB hub, try a powered hub\nor a port directly on this Mac (the dongle needs full power).\nSettings → USB devices shows everything this Mac can see.".into(),
+                    None => format!(
+                        "No dongle found. Check both cables. On a USB hub, try a powered hub\nor a port directly on {pc} (the dongle needs full power).\nSettings → USB devices shows everything {pc} can see.",
+                        pc = crate::platform::THIS_COMPUTER
+                    ),
                 };
                 self.overlay = Some(why.clone());
                 self.message = why.lines().next().unwrap_or("").into();
@@ -291,7 +299,9 @@ impl Console {
                 self.message = format!("Found the dongle but couldn't open it yet: {e} Retrying…");
                 if by_hand || self.open_failures >= 3 {
                     self.overlay = Some(format!(
-                        "Found the dongle but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on this Mac."
+                        "Found the dongle but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on {}.{}",
+                        crate::platform::THIS_COMPUTER,
+                        usbdev::DRIVER_HINT
                     ));
                 }
             }
@@ -622,6 +632,18 @@ impl Console {
 
     /// Keys typed on this computer go to the server while the picture has the keyboard.
     fn take_keyboard(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            // Windows: keys come from a keyboard hook while the server has them, so the Windows
+            // key, Alt+Tab and the like reach the server instead of this PC.
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+            let want = self.kb_focus && self.connected() && focused;
+            crate::winkeys::set_active(want);
+            if want && crate::winkeys::running() {
+                self.take_hooked_keys(ctx);
+                return;
+            }
+        }
         if !self.kb_focus || !self.connected() {
             return;
         }
@@ -672,6 +694,36 @@ impl Console {
         }
     }
 
+    /// Windows: the keys the hook caught since last time, sent on to the server.
+    #[cfg(windows)]
+    fn take_hooked_keys(&mut self, ctx: &egui::Context) {
+        // The hook swallows keys before the window sees them; drop any typing that still came
+        // through (e.g. from an on-screen keyboard), so it can't trigger the app's shortcuts.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
+                | egui::Event::Cut | egui::Event::Paste(_)))
+        });
+        for (u, down) in crate::winkeys::take() {
+            if down {
+                // Held keys repeat on this PC; the server repeats them itself.
+                if !self.held.contains(&u) {
+                    self.key(u, true);
+                }
+            } else if self.held.contains(&u) {
+                self.key(u, false);
+            }
+            if [proto::LCTRL, proto::LALT, proto::LSHIFT].iter().all(|m| self.held.contains(m)) {
+                crate::winkeys::set_active(false);
+                let _ = crate::winkeys::take();
+                self.release_all();
+                self.kb_focus = false;
+                self.unlock(ctx);
+                self.message = "Released the mouse and keyboard.".into();
+                return;
+            }
+        }
+    }
+
     // ------------------------------------------------------------ mouse
     fn unlock(&mut self, ctx: &egui::Context) {
         if self.locked {
@@ -682,7 +734,10 @@ impl Console {
     }
     fn lock(&mut self, ctx: &egui::Context) {
         self.locked = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+        // Windows can't pin the pointer in place, only keep it inside the window; the moves
+        // still arrive as raw mouse movement either way.
+        let grab = if cfg!(windows) { egui::CursorGrab::Confined } else { egui::CursorGrab::Locked };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
     }
     fn flush_mouse(&mut self) {
@@ -720,7 +775,14 @@ impl Console {
                 egui::Event::MouseMoved(d) => Some(*d),
                 _ => None,
             }).fold(Vec2::ZERO, |a, d| a + d);
-            (i.pointer.latest_pos(), b, raw, i.raw_scroll_delta.y)
+            // A mouse wheel reports whole lines (one per notch); count each as a full notch here.
+            // Trackpads report points, which add up as before.
+            let wheel: f32 = i.raw.events.iter().filter_map(|e| match e {
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => Some(delta.y * 100.0),
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => Some(delta.y),
+                _ => None,
+            }).sum();
+            (i.pointer.latest_pos(), b, raw, wheel)
         });
         let on_bar = ctx.memory(|m| m.any_popup_open()) || self.popup != 0
             || pointer.is_some_and(|p| [self.bar_rect, self.vkb_rect, self.type_rect, if self.popup != 0 { self.popup_rect } else { None }].iter().flatten().any(|r| r.contains(p)));
@@ -827,7 +889,7 @@ impl Console {
     fn snapshot(&mut self) {
         let (w, h) = self.active;
         let data = self.decoder.lock().unwrap().crop(w, h);
-        let dir = std::env::var("HOME").map(|h| PathBuf::from(h).join("Desktop")).unwrap_or_else(|_| PathBuf::from("."));
+        let dir = files::snapshot_dir();
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let path = dir.join(format!("snapshot-{t}.png"));
         let res = crate::write_png(&path, w as u32, h as u32, &data);
@@ -941,15 +1003,16 @@ impl Console {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             let hint_y = bottom - 18.0;
+            let keys = crate::platform::RELEASE_KEYS;
             let hint = if self.locked {
-                Some("Mouse captured — press left Control-Option-Shift to release it")
+                Some(format!("Mouse captured — press {keys} to release it"))
             } else if self.kb_focus && live {
-                Some("Typing goes to the server — press left Control-Option-Shift to stop")
+                Some(format!("Typing goes to the server — press {keys} to stop"))
             } else {
                 None
             };
             if let Some(h) = hint {
-                let galley = p.layout_no_wrap(h.to_string(), egui::FontId::proportional(11.5), crate::theme::hud_muted());
+                let galley = p.layout_no_wrap(h, egui::FontId::proportional(11.5), crate::theme::hud_muted());
                 let r = Rect::from_center_size(Pos2::new(avail.center().x, hint_y), galley.size() + Vec2::new(24.0, 10.0));
                 p.rect_filled(r, Rounding::same(11.0), crate::theme::hud_fill());
                 p.galley(r.min + Vec2::new(12.0, 5.0), galley, crate::theme::hud_muted());
