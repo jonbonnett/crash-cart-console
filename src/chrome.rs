@@ -5,8 +5,9 @@
 use super::*;
 use crate::macmenu::{Action, MenuState};
 use crate::native;
+#[allow(unused_imports)] // hud_key_hi is unused here but kept so this list matches the open branches
 use crate::theme::{
-    default_button, hud_frame, hud_key, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
+    default_button, hud_frame, hud_key, hud_key_hi, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
 };
 
 #[derive(Clone, Copy, PartialEq)]
