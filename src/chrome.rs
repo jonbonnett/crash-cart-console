@@ -609,24 +609,40 @@ impl Console {
         let on = self.connected();
         let ctx = ui.ctx().clone();
         self.hud_popup(ui, 2, button, 240.0, |this, ui| {
-            // A menu row: a tick column on the leading side, as in Mac menus.
+            // A menu row drawn the way Mac menus draw them: a tick column on the leading side,
+            // and the row under the pointer highlighted in the accent colour with white text.
             let item = |ui: &mut egui::Ui, label: &str, enabled: bool, ticked: bool| -> bool {
-                let b = egui::Button::new(RichText::new(label).color(if enabled { hud_text() } else { hud_muted() }))
-                    .fill(Color32::TRANSPARENT)
-                    .min_size(Vec2::new(ui.available_width(), 24.0));
-                let mut r = ui.add_enabled(enabled, b);
-                if ticked {
-                    let c = Pos2::new(r.rect.min.x + 9.0, r.rect.center().y);
-                    let pts = vec![c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.5, -3.2)];
-                    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.6_f32, hud_text())));
-                    let label = label.to_string();
-                    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, true, &label));
+                let size = Vec2::new(ui.available_width(), 22.0);
+                let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+                let lit = enabled && (resp.hovered() || resp.has_focus());
+                let fg = if lit {
+                    Color32::WHITE
+                } else if enabled {
+                    hud_text()
+                } else {
+                    hud_muted()
+                };
+                let p = ui.painter();
+                if lit {
+                    p.rect_filled(rect, Rounding::same(5.0), accent());
                 }
-                r = r.on_hover_cursor(egui::CursorIcon::Default);
-                r.clicked()
+                if ticked {
+                    let c = Pos2::new(rect.min.x + 10.0, rect.center().y);
+                    let pts = vec![c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.5, -3.2)];
+                    p.add(egui::Shape::line(pts, Stroke::new(1.6_f32, fg)));
+                }
+                p.text(Pos2::new(rect.min.x + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), fg);
+                let label = label.to_string();
+                resp.widget_info(|| {
+                    if ticked {
+                        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, true, &label)
+                    } else {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label)
+                    }
+                });
+                resp.clicked()
             };
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.spacing_mut().button_padding.x = 20.0;
+            ui.spacing_mut().item_spacing.y = 1.0;
             let mut chosen = None;
             if item(ui, "Send Windows Key", on, false) {
                 chosen = Some(Action::WindowsKey);
