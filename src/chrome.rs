@@ -6,7 +6,7 @@ use super::*;
 use crate::macmenu::{Action, MenuState};
 use crate::native;
 use crate::theme::{
-    default_button, hud_frame, hud_key, hud_key_hi, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
+    default_button, hud_frame, hud_key, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,13 +155,19 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, name: &str, help: &str, on: bool, 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
     name_for_voiceover(&resp, egui::WidgetType::Button, name);
     let p = ui.painter();
-    if enabled && (resp.hovered() || on) {
-        p.rect_filled(rect, Rounding::same(6.0), if resp.is_pointer_button_down_on() { hud_key_hi() } else { hud_key() });
+    // Under the pointer: the accent colour, as the ••• menu's rows are. Pressed: a little darker.
+    // Turned on (keyboard shown, tapping…): a softer accent fill, so it still stands out.
+    let hovered = enabled && resp.hovered();
+    if hovered {
+        let fill = if resp.is_pointer_button_down_on() { accent().gamma_multiply(0.8) } else { accent() };
+        p.rect_filled(rect, Rounding::same(6.0), fill);
+    } else if enabled && on {
+        p.rect_filled(rect, Rounding::same(6.0), alpha(accent(), 90));
     }
     let c = if !enabled {
         Color32::from_white_alpha(70)
-    } else if on {
-        accent()
+    } else if hovered || on {
+        Color32::WHITE
     } else {
         hud_text()
     };

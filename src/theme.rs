@@ -112,7 +112,6 @@ pub fn hud_stroke() -> Color32 { Color32::from_rgba_unmultiplied(255, 255, 255, 
 pub fn hud_text() -> Color32 { Color32::from_rgb(235, 235, 240) }
 pub fn hud_muted() -> Color32 { Color32::from_rgb(160, 160, 166) }
 pub fn hud_key() -> Color32 { Color32::from_rgba_unmultiplied(255, 255, 255, 30) }
-pub fn hud_key_hi() -> Color32 { Color32::from_rgba_unmultiplied(255, 255, 255, 55) }
 pub fn hud_modkey() -> Color32 { Color32::from_rgba_unmultiplied(255, 255, 255, 16) }
 pub fn hud_shadow() -> egui::epaint::Shadow {
     egui::epaint::Shadow { offset: Vec2::new(0.0, 8.0), blur: 28.0, spread: 0.0, color: Color32::from_black_alpha(90) }
@@ -134,17 +133,20 @@ pub fn hud_style(ui: &mut egui::Ui) {
     v.override_text_color = Some(hud_text());
     v.selection.bg_fill = accent();
     v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    for (w, fill) in [
-        (&mut v.widgets.inactive, Color32::TRANSPARENT),
-        (&mut v.widgets.hovered, hud_key()),
-        (&mut v.widgets.active, hud_key_hi()),
-        (&mut v.widgets.open, hud_key()),
+    // Buttons in the HUD light up in the accent colour under the pointer, like the toolbar's
+    // icon buttons and the ••• menu's rows.
+    let acc = accent();
+    for (w, fill, fg) in [
+        (&mut v.widgets.inactive, Color32::TRANSPARENT, hud_text()),
+        (&mut v.widgets.hovered, acc, Color32::WHITE),
+        (&mut v.widgets.active, acc.gamma_multiply(0.8), Color32::WHITE),
+        (&mut v.widgets.open, hud_key(), hud_text()),
     ] {
         w.rounding = Rounding::same(6.0);
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::NONE;
-        w.fg_stroke.color = hud_text();
+        w.fg_stroke.color = fg;
     }
     v.widgets.noninteractive.fg_stroke.color = hud_text();
     v.window_fill = rgb(40, 40, 42);
