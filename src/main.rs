@@ -24,6 +24,8 @@ mod theme;
 mod usbdev;
 #[cfg(windows)]
 mod winkeys;
+#[cfg(windows)]
+mod windriver;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -69,6 +71,11 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), 
 }
 
 fn main() -> eframe::Result<()> {
+    // The elevated copy started by Settings → Advanced → Install driver.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == windriver::INSTALL_ARG) {
+        std::process::exit(windriver::install_here() as i32);
+    }
     let args = parse_args();
     let data_dir = files::find_data_dir(args.data_dir);
     let quit_at = args.quit_after.map(|s| Instant::now() + Duration::from_secs(s));

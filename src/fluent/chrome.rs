@@ -1128,11 +1128,39 @@ impl Console {
         card_block(
             ui,
             "USB driver",
-            "Windows only lets this app use the dongle once it has the WinUSB driver, which is built into Windows. If the dongle is listed below but won't connect: open Device Manager, right-click the dongle (hardware ID VID_152A&PID_8460) and choose Update driver → Browse my computer for drivers → Let me pick from a list. Choose Universal Serial Bus devices, then WinUsb Device, and replug the dongle. This also works on Windows on Arm, where Zadig can't install drivers. The vendor's own Windows app may stop working with the dongle afterwards.",
+            "Windows only lets this app use the dongle once it has the WinUSB driver, which is built into Windows. If the dongle is listed below but won't connect, plug it in and select Install driver; Windows asks for permission, then switches the dongle to WinUSB. The vendor's own Windows app may stop working with the dongle afterwards.\n\nTo do it by hand instead: in Device Manager, right-click the dongle (with the vendor's driver it's \"Analog VGA with USB/PS2 Adapter\" under Digital Crash Carts; hardware ID VID_152A&PID_8460) → Update driver → Browse my computer for drivers → Let me pick from a list → untick Show compatible hardware → WinUsb Device, then replug the dongle.",
             |ui| {
-                if ui.add(push_button("Open Device Manager")).clicked() {
-                    let _ = std::process::Command::new("control.exe").args(["/name", "Microsoft.DeviceManager"]).spawn();
+                #[cfg(windows)]
+                let state = crate::windriver::state();
+                #[cfg(not(windows))]
+                let state: Option<()> = None;
+                ui.horizontal(|ui| {
+                    #[cfg(windows)]
+                    {
+                        let working = state == crate::windriver::State::Working;
+                        let label = if working { "Installing…" } else { "Install driver" };
+                        if ui.add_enabled(!working, default_button(label)).clicked() {
+                            crate::windriver::start(ui.ctx());
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = ui.add_enabled(false, default_button("Install driver"));
+                    if ui.add(push_button("Open Device Manager")).clicked() {
+                        let _ = std::process::Command::new("control.exe").args(["/name", "Microsoft.DeviceManager"]).spawn();
+                    }
+                });
+                #[cfg(windows)]
+                match &state {
+                    crate::windriver::State::Done(m) => {
+                        ui.add(egui::Label::new(RichText::new(m).font(caption()).color(good())).wrap());
+                    }
+                    crate::windriver::State::Failed(m) => {
+                        ui.add(egui::Label::new(RichText::new(m).font(caption()).color(warn())).wrap());
+                    }
+                    _ => {}
                 }
+                #[cfg(not(windows))]
+                let _ = state;
             },
         );
         card_block(ui, "USB devices", "Everything this PC can see. The dongle shows as 152a:8460; if it isn't listed, try a powered hub or a port on the PC itself.", |ui| {

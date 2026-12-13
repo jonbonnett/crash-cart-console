@@ -20,7 +20,7 @@ const VIDEO_QUEUE: usize = 4;
 /// Extra advice when the dongle is found but can't be opened. Windows only lets apps like this
 /// one use a USB device that has the WinUSB driver.
 pub const DRIVER_HINT: &str = if cfg!(windows) {
-    "\nOn Windows the dongle needs the WinUSB driver: Settings → Advanced explains how to add it."
+    "\nOn Windows the dongle needs the WinUSB driver: Settings → Advanced → USB driver → Install driver."
 } else {
     ""
 };
@@ -146,7 +146,12 @@ impl Dongle {
             let _ = device.set_configuration(1).wait();
         }
         let iface = device.claim_interface(0).wait().map_err(|e| {
-            format!("Could not use the dongle ({e}). Is another program using it? Quit it and try again.")
+            let text = e.to_string();
+            if cfg!(windows) && text.contains("incompatible driver") {
+                "Windows has another driver on the dongle (probably the vendor's), not WinUSB.".to_string()
+            } else {
+                format!("Could not use the dongle ({e}). Is another program using it? Quit it and try again.")
+            }
         })?;
         // Find the three pipes from the dongle's own description: commands out (normally 04),
         // video in (82) and replies in (83). Each may be a bulk or an interrupt pipe.

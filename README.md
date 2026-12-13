@@ -45,8 +45,10 @@ cart needed.
   If the vendor's app is in `/Applications` (Mac) or Program Files (Windows), Crash Cart
   Console finds the files on its own. On Windows they can also sit next to the `.exe`.
   Otherwise, choose their folder in Settings → Advanced → Dongle files.
-- **Windows only:** the adapter needs Windows' built-in WinUSB driver, once per PC. In Device
-  Manager, right-click the adapter (hardware ID `VID_152A&PID_8460`) → Update driver → Browse my
+- **Windows only:** the adapter needs Windows' built-in WinUSB driver, once per PC. Select
+  Settings → Advanced → Install driver, or do it by hand: in Device Manager, right-click the
+  adapter ("Analog VGA with USB/PS2 Adapter" under "Digital Crash Carts" while the vendor's
+  driver is on it; hardware ID `VID_152A&PID_8460`) → Update driver → Browse my
   computer → Let me pick → Universal Serial Bus devices → WinUsb Device. This works on Windows
   on Arm too, where [Zadig](https://zadig.akeo.ie) can't install drivers; on x64 Zadig also
   works (Options → List All Devices, `152A 8460`, WinUSB, Replace Driver). The vendor's own

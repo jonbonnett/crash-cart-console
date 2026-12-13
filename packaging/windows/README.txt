@@ -15,10 +15,12 @@ app isn't signed. Select "More info", then "Run anyway".
 
 2. The USB driver (once per PC)
    Windows only lets this app use the dongle once it has the WinUSB driver. WinUSB is part
-   of Windows, so nothing needs downloading:
+   of Windows, so nothing needs downloading. The easy way: plug the dongle in, open
+   Settings > Advanced and select Install driver, then allow the change. By hand:
    - Plug in the dongle, right-click Start and open Device Manager.
-   - Find the dongle (USB ID 152A 8460; it may be under "Other devices", "Universal Serial
-     Bus controllers" or under the vendor's name). To check, open it and look at Details >
+   - Find the dongle. With the vendor's driver it's "Analog VGA with USB/PS2 Adapter" under
+     "Digital Crash Carts"; otherwise look under "Other devices" or "Universal Serial Bus
+     controllers". To check, open it and look at Details >
      Hardware Ids for VID_152A&PID_8460.
    - Right-click it > Update driver > Browse my computer for drivers > Let me pick from a
      list of available drivers on my computer.
