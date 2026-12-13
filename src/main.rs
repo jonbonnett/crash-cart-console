@@ -26,6 +26,8 @@ mod usbdev;
 mod winkeys;
 #[cfg(windows)]
 mod windriver;
+#[cfg(windows)]
+mod usbio;
 
 use eframe::egui;
 use std::path::PathBuf;

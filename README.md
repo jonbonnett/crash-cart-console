@@ -45,7 +45,9 @@ cart needed.
   If the vendor's app is in `/Applications` (Mac) or Program Files (Windows), Crash Cart
   Console finds the files on its own. On Windows they can also sit next to the `.exe`.
   Otherwise, choose their folder in Settings → Advanced → Dongle files.
-- **Windows only:** the adapter needs Windows' built-in WinUSB driver, once per PC. Select
+- **Windows only:** if StarTech's own Windows app is installed, Crash Cart Console uses its
+  driver (Thesycon USBIO, renamed dccdrv) and both apps work with the adapter. Otherwise the
+  adapter needs Windows' built-in WinUSB driver, once per PC. Select
   Settings → Advanced → Install driver, or do it by hand: in Device Manager, right-click the
   adapter ("Analog VGA with USB/PS2 Adapter" under "Digital Crash Carts" while the vendor's
   driver is on it; hardware ID `VID_152A&PID_8460`) → Update driver → Browse my
@@ -109,6 +111,8 @@ the run's **Artifacts**.
 | `src/platform.rs` | Words that differ between Mac and Windows |
 | `src/proto.rs` | The adapter's protocol and the video tile decoder |
 | `src/usbdev.rs` | The USB connection (commands, replies and video stream) |
+| `src/usbio.rs` | Windows: the USB connection through StarTech's own driver (Thesycon USBIO) |
+| `src/windriver.rs` | Windows: the Install driver button (puts WinUSB on the adapter) |
 | `src/files.rs` | Support-file lookup and saved preferences |
 | `packaging/macos/` | Mac build script and app icon (`AppIcon.icon` is the Liquid Glass icon, built when Xcode 26 is installed) |
 | `packaging/windows/` | Windows build script, icon, manifest and read-me |

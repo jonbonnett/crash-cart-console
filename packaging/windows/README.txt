@@ -14,7 +14,9 @@ app isn't signed. Select "More info", then "Run anyway".
    choose their folder in Settings > Advanced > Dongle files.
 
 2. The USB driver (once per PC)
-   Windows only lets this app use the dongle once it has the WinUSB driver. WinUSB is part
+   If StarTech's own "USB Crash Cart Adapter" app is installed, there's nothing to do: this
+   app uses StarTech's driver, and both apps work with the dongle (one at a time).
+   Otherwise the dongle needs Windows' own WinUSB driver. WinUSB is part
    of Windows, so nothing needs downloading. The easy way: plug the dongle in, open
    Settings > Advanced and select Install driver, then allow the change. By hand:
    - Plug in the dongle, right-click Start and open Device Manager.

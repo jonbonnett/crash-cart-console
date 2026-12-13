@@ -1128,7 +1128,7 @@ impl Console {
         card_block(
             ui,
             "USB driver",
-            "Windows only lets this app use the dongle once it has the WinUSB driver, which is built into Windows. If the dongle is listed below but won't connect, plug it in and select Install driver; Windows asks for permission, then switches the dongle to WinUSB. The vendor's own Windows app may stop working with the dongle afterwards.\n\nTo do it by hand instead: in Device Manager, right-click the dongle (with the vendor's driver it's \"Analog VGA with USB/PS2 Adapter\" under Digital Crash Carts; hardware ID VID_152A&PID_8460) → Update driver → Browse my computer for drivers → Let me pick from a list → Have Disk → Browse to C:\\Windows\\INF\\winusb.inf → WinUsb Device, then replug the dongle.",
+            "If StarTech's USB Crash Cart Adapter app is installed, this app uses its driver, and both apps work with the dongle (one at a time). Without it, the dongle needs Windows' own WinUSB driver: plug the dongle in and select Install driver, and allow the change. StarTech's app won't work with the dongle after that until you reinstall its driver.\n\nTo add WinUSB by hand instead: in Device Manager, right-click the dongle (with the vendor's driver it's \"Analog VGA with USB/PS2 Adapter\" under Digital Crash Carts; hardware ID VID_152A&PID_8460) → Update driver → Browse my computer for drivers → Let me pick from a list → Have Disk → Browse to C:\\Windows\\INF\\winusb.inf → WinUsb Device, then replug the dongle.",
             |ui| {
                 #[cfg(windows)]
                 let state = crate::windriver::state();
