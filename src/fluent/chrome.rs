@@ -1128,7 +1128,7 @@ impl Console {
         card_block(
             ui,
             "USB driver",
-            "Windows only lets this app use the dongle once it has the WinUSB driver, which is built into Windows. If the dongle is listed below but won't connect, plug it in and select Install driver; Windows asks for permission, then switches the dongle to WinUSB. The vendor's own Windows app may stop working with the dongle afterwards.\n\nTo do it by hand instead: in Device Manager, right-click the dongle (with the vendor's driver it's \"Analog VGA with USB/PS2 Adapter\" under Digital Crash Carts; hardware ID VID_152A&PID_8460) → Update driver → Browse my computer for drivers → Let me pick from a list → untick Show compatible hardware → WinUsb Device, then replug the dongle.",
+            "Windows only lets this app use the dongle once it has the WinUSB driver, which is built into Windows. If the dongle is listed below but won't connect, plug it in and select Install driver; Windows asks for permission, then switches the dongle to WinUSB. The vendor's own Windows app may stop working with the dongle afterwards.\n\nTo do it by hand instead: in Device Manager, right-click the dongle (with the vendor's driver it's \"Analog VGA with USB/PS2 Adapter\" under Digital Crash Carts; hardware ID VID_152A&PID_8460) → Update driver → Browse my computer for drivers → Let me pick from a list → Have Disk → Browse to C:\\Windows\\INF\\winusb.inf → WinUsb Device, then replug the dongle.",
             |ui| {
                 #[cfg(windows)]
                 let state = crate::windriver::state();

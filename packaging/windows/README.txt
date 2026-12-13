@@ -24,10 +24,11 @@ app isn't signed. Select "More info", then "Run anyway".
      Hardware Ids for VID_152A&PID_8460.
    - Right-click it > Update driver > Browse my computer for drivers > Let me pick from a
      list of available drivers on my computer.
-   - Choose "Universal Serial Bus devices" (untick "Show compatible hardware" if needed),
-     then on the left "WinUsb Device" and on the right "WinUsb Device", and Next. Accept the
-     warning.
+   - Select Have Disk > Browse, open C:\Windows\INF\winusb.inf, and select OK.
+   - Pick "WinUsb Device", select Next, and Yes on the warning.
    - Unplug and replug the dongle.
+   If WinUsb Device isn't offered: right-click the dongle > Uninstall device, tick "Attempt
+   to remove the driver for this device", replug it, and repeat the steps above.
    This works on every Windows 10/11 PC, including Windows on Arm, where Zadig can't install
    drivers. On x64 PCs Zadig (https://zadig.akeo.ie) also works: Options > List All Devices,
    pick 152A 8460, WinUSB, Replace Driver.
