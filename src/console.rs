@@ -259,6 +259,15 @@ impl Console {
     fn connected(&self) -> bool {
         self.dongle.is_some()
     }
+    /// An Openterface KVM-Go (or Mini-KVM) rather than the StarTech dongle: its picture is
+    /// digital and needs none of the dongle's picture settings, files or firmware.
+    pub(crate) fn openterface(&self) -> bool {
+        self.dongle.as_ref().is_some_and(|d| d.kind == usbdev::Kind::Openterface)
+    }
+    /// The adapter's short name for messages.
+    pub(crate) fn adapter_name(&self) -> &'static str {
+        self.dongle.as_ref().map(|d| d.name).unwrap_or("dongle")
+    }
     fn send(&self, m: Vec<u8>) {
         if let Some(d) = &self.dongle {
             d.send(m);
@@ -272,14 +281,14 @@ impl Console {
     fn try_connect(&mut self, by_hand: bool) {
         let (found, seen) = usbdev::scan();
         self.usb_seen = seen;
-        let Some(info) = found else {
+        let Some(found) = found else {
             self.first_seen = None;
             let other = self.usb_seen.iter().find(|s| s.same_maker && !s.ours).map(|s| s.label.clone());
             if by_hand {
                 let why = match other {
                     Some(l) => format!("Found a device from the same maker, but not the crash cart dongle:\n{l}"),
                     None => format!(
-                        "No dongle found. Check both cables. On a USB hub, try a powered hub\nor a port directly on {pc} (the dongle needs full power).\nSettings → USB devices shows everything {pc} can see.",
+                        "No dongle or Openterface KVM-Go found. Check both cables. On a USB hub, try a powered hub\nor a port directly on {pc} (the dongle needs full power).\nSettings → USB devices shows everything {pc} can see.",
                         pc = crate::platform::THIS_COMPUTER
                     ),
                 };
@@ -302,7 +311,15 @@ impl Console {
             }
             None => std::sync::Arc::new(|| {}),
         };
-        match Dongle::open(&info, self.decoder.clone(), wake) {
+        let opened = match &found {
+            usbdev::Found::StarTech(info) => Dongle::open(info, self.decoder.clone(), wake),
+            usbdev::Found::Openterface(f) => crate::openterface::open(f, self.decoder.clone(), wake),
+        };
+        let name = match &found {
+            usbdev::Found::StarTech(_) => "dongle",
+            usbdev::Found::Openterface(f) => f.model,
+        };
+        match opened {
             Ok(d) => {
                 self.open_failures = 0;
                 self.st = DevState { no_video: 99, need_versions: true, ..Default::default() };
@@ -311,7 +328,7 @@ impl Console {
                 self.quiet_note.clear();
                 self.overlay = Some("Connecting…".into());
                 // Start-up: (Linux mode), versions, status.
-                if cfg!(target_os = "linux") {
+                if cfg!(target_os = "linux") && !self.openterface() {
                     std::thread::sleep(Duration::from_millis(100));
                     self.cmd(b'l');
                 }
@@ -324,12 +341,12 @@ impl Console {
                 self.open_failures += 1;
                 let wait = self.open_failures.min(5) as u64;
                 self.last_scan = Instant::now() + Duration::from_secs(wait.saturating_sub(1));
-                self.message = format!("Found the dongle but couldn't open it yet: {e} Retrying…");
+                self.message = format!("Found the {name} but couldn't open it yet: {e} Retrying…");
                 if by_hand || self.open_failures >= 3 {
+                    let hint = if name == "dongle" { usbdev::DRIVER_HINT } else { "" };
                     self.overlay = Some(format!(
-                        "Found the dongle but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on {}.{}",
+                        "Found the {name} but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on {}.{hint}",
                         crate::platform::THIS_COMPUTER,
-                        usbdev::DRIVER_HINT
                     ));
                 }
             }
@@ -358,6 +375,16 @@ impl Console {
             match e {
                 DevEvent::Reply(c, a) => self.on_reply(c, &a),
                 DevEvent::Log(t) => self.message = t,
+                DevEvent::Versions(rows) => {
+                    self.st.versions = rows;
+                    self.st.need_versions = false;
+                }
+                DevEvent::Stop(why) => {
+                    // Needs the user (e.g. camera permission): stop trying until they press
+                    // Connect again.
+                    self.auto_connect = false;
+                    self.disconnect(&why);
+                }
                 DevEvent::Gone(why) => {
                     // Lost by itself (unplugged, or the server powered off): no notice, just
                     // go back to looking for it, which the window and toolbar already show.
@@ -532,7 +559,9 @@ impl Console {
                 self.decoder.lock().unwrap().mark_all();
             }
         }
-        if s.no_video == 0 {
+        // The automatic fix for a misread mode is the dongle's: an Openterface's picture size
+        // is the capture format it was given, not a measurement.
+        if s.no_video == 0 && !self.openterface() {
             self.watch_mode();
         }
         self.st.km_okay = s.km_okay;
@@ -661,6 +690,9 @@ impl Console {
     }
 
     fn check_firmware(&mut self, stamp: u32) {
+        if self.openterface() {
+            return;
+        }
         if let Some(fw) = self.read_file(files::FIRMWARE_FILE) {
             if let Some(have) = proto::firmware_stamp(&fw) {
                 if have != 0 && have != stamp {

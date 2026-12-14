@@ -11,10 +11,15 @@
 // A Windows release build is a window app: no console window opens behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Linux builds (for tests and screenshots) have no camera code, so parts go unused there.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[path = "capture/mod.rs"]
+mod capture;
 mod console;
 mod files;
 mod macmenu;
 mod native;
+mod openterface;
 mod platform;
 mod proto;
 // Mac (and Linux): Apple's look. Windows: Fluent 2. Build with `--features fluent-preview` to

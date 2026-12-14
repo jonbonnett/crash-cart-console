@@ -583,7 +583,8 @@ impl Console {
                 }
             }
             ui.separator();
-            if item(ui, "Auto-Adjust Picture", on, false) {
+            // An Openterface's picture is digital: nothing to adjust.
+            if !this.openterface() && item(ui, "Auto-Adjust Picture", on, false) {
                 chosen = Some(Action::AutoAdjust);
             }
             if item(ui, "Save Snapshot to Desktop", on, false) {
@@ -898,6 +899,10 @@ impl Console {
     }
 
     fn settings_picture(&mut self, ui: &mut egui::Ui) {
+        if self.openterface() {
+            form_note(ui, &format!("The {}'s picture is digital (HDMI), so it needs no adjusting.", self.adapter_name()));
+            return;
+        }
         let on = self.connected();
         if !on {
             form_note(ui, "Connect the dongle to change these.");
@@ -977,6 +982,10 @@ impl Console {
     }
 
     fn settings_advanced(&mut self, ui: &mut egui::Ui) {
+        if self.openterface() {
+            self.settings_advanced_openterface(ui);
+            return;
+        }
         let on = self.connected();
         if !on {
             form_note(ui, "Connect the dongle to change the settings in the first two groups.");
@@ -1067,6 +1076,37 @@ impl Console {
             )).size(11.0).color(if fpga { muted() } else { warn() }));
         });
         form_separator(ui);
+        self.usb_devices(ui);
+        form_note(ui, "The dongle shows as 152a:8460 (an Openterface KVM-Go as 345f:2132). If it isn't listed, try a powered hub or a port on the Mac itself.");
+        self.adapter_details(ui, "Dongle:");
+    }
+
+    /// Settings → Advanced with an Openterface: it has no picture engine, firmware files or
+    /// dongle settings, only the keyboard and mouse.
+    fn settings_advanced_openterface(&mut self, ui: &mut egui::Ui) {
+        form_row(ui, "Keyboard and mouse:", |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(push_button("Let Go of All Keys")).on_hover_text("Release every key and button on the server").clicked() {
+                    self.cmd(b'h');
+                }
+                if ui.add_enabled(self.rel_mode, push_button("Re-sync Pointer")).on_hover_text("Move the server's pointer to its top-left corner").clicked() {
+                    for _ in 0..40 {
+                        self.send(proto::mouse_msg(false, self.buttons, -100, -100, 0));
+                    }
+                    self.message = "Pointer moved to the top-left corner.".into();
+                }
+            });
+        });
+        if !self.st.km_okay {
+            form_note(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
+        }
+        form_separator(ui);
+        self.usb_devices(ui);
+        form_note(ui, "The KVM-Go shows as two devices: its video (345f:2132) and its keyboard and mouse (1a86:fe0c).");
+        self.adapter_details(ui, "KVM:");
+    }
+
+    fn usb_devices(&mut self, ui: &mut egui::Ui) {
         form_row(ui, "USB devices:", |ui| {
             for d in &self.usb_seen {
                 let t = RichText::new(&d.label).monospace();
@@ -1076,10 +1116,12 @@ impl Console {
                 self.usb_seen = usbdev::scan().1;
             }
         });
-        form_note(ui, "The dongle shows as 152a:8460. If it isn't listed, try a powered hub or a port on the Mac itself.");
+    }
+
+    fn adapter_details(&mut self, ui: &mut egui::Ui, label: &str) {
         if !self.st.versions.is_empty() {
             form_separator(ui);
-            form_row(ui, "Dongle:", |ui| {
+            form_row(ui, label, |ui| {
                 egui::Grid::new("versions").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
                     for (k, v) in &self.st.versions {
                         ui.label(RichText::new(k).size(11.0).color(muted()));
@@ -1160,7 +1202,7 @@ impl Console {
         let (title, sub) = if connected {
             ("Starting the Picture…", "Waiting for the server's screen.")
         } else if self.auto_connect {
-            ("Looking for the Crash Cart Dongle", "Plug the dongle into the server's VGA and USB ports, then into this Mac.")
+            ("Looking for the Crash Cart Dongle", "Plug the dongle (or an Openterface KVM-Go) into the server, then into this Mac.")
         } else {
             ("Not Connected", "Plug the dongle into the server and this Mac, then click Connect.")
         };

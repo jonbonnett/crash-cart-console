@@ -669,7 +669,10 @@ impl Console {
                 item(ui, None, label, "", on, on && this.st.leds & bit != 0, a);
             }
             menu_separator(ui);
-            item(ui, Some(Glyph::Sync), "Auto-adjust picture", "", on, false, Action::AutoAdjust);
+            // An Openterface's picture is digital: nothing to adjust.
+            if !this.openterface() {
+                item(ui, Some(Glyph::Sync), "Auto-adjust picture", "", on, false, Action::AutoAdjust);
+            }
             item(ui, Some(Glyph::Keyboard), "Reconnect keyboard and mouse", "", on, false, Action::ReplugKeyboard);
             item(ui, Some(Glyph::Camera), "Save snapshot to Pictures", "", on, false, Action::Snapshot);
             menu_separator(ui);
@@ -979,6 +982,10 @@ impl Console {
     }
 
     fn settings_picture(&mut self, ui: &mut Ui) {
+        if self.openterface() {
+            info_bar(ui, &format!("The {}'s picture is digital (HDMI), so it needs no adjusting.", self.adapter_name()));
+            return;
+        }
         let on = self.connected();
         if !on {
             info_bar(ui, "Connect the dongle to change these settings.");
@@ -1050,6 +1057,10 @@ impl Console {
     }
 
     fn settings_advanced(&mut self, ui: &mut Ui) {
+        if self.openterface() {
+            self.settings_advanced_openterface(ui);
+            return;
+        }
         let on = self.connected();
         if !on {
             info_bar(ui, "Connect the dongle to change the settings in the first two groups.");
@@ -1163,7 +1174,37 @@ impl Console {
                 let _ = state;
             },
         );
-        card_block(ui, "USB devices", "Everything this PC can see. The dongle shows as 152a:8460; if it isn't listed, try a powered hub or a port on the PC itself.", |ui| {
+        self.usb_devices(ui, "Everything this PC can see. The dongle shows as 152a:8460 (an Openterface KVM-Go as 345f:2132); if it isn't listed, try a powered hub or a port on the PC itself.");
+        self.adapter_details(ui, "Dongle versions");
+    }
+
+    /// Settings → Advanced with an Openterface: it has no picture engine, firmware files,
+    /// driver or dongle settings, only the keyboard and mouse.
+    fn settings_advanced_openterface(&mut self, ui: &mut Ui) {
+        if !self.st.km_okay {
+            info_bar(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
+        }
+        section(ui, "Keyboard and mouse");
+        card_row(ui, "Let go of all keys", "Release every key and mouse button on the server.", |ui| {
+            if ui.add(push_button("Release")).clicked() {
+                self.cmd(b'h');
+            }
+        });
+        card_row(ui, "Re-sync pointer", "Move the server's pointer to its top-left corner (relative mouse only).", |ui| {
+            if ui.add_enabled(self.rel_mode, push_button("Re-sync")).clicked() {
+                for _ in 0..40 {
+                    self.send(proto::mouse_msg(false, self.buttons, -100, -100, 0));
+                }
+                self.message = "Pointer moved to the top-left corner.".into();
+            }
+        });
+        section(ui, "Openterface");
+        self.usb_devices(ui, "The KVM-Go shows as two devices: its video (345f:2132) and its keyboard and mouse (1a86:fe0c). Windows has the drivers for both built in.");
+        self.adapter_details(ui, "Details");
+    }
+
+    fn usb_devices(&mut self, ui: &mut Ui, note: &str) {
+        card_block(ui, "USB devices", note, |ui| {
             for d in &self.usb_seen {
                 let t = RichText::new(&d.label).monospace();
                 ui.label(if d.ours { t.color(good()) } else if d.same_maker { t.color(accent_text()) } else { t.color(muted()) });
@@ -1172,8 +1213,11 @@ impl Console {
                 self.usb_seen = usbdev::scan().1;
             }
         });
+    }
+
+    fn adapter_details(&mut self, ui: &mut Ui, title: &str) {
         if !self.st.versions.is_empty() {
-            card_block(ui, "Dongle versions", "", |ui| {
+            card_block(ui, title, "", |ui| {
                 egui::Grid::new("versions").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                     for (k, v) in &self.st.versions {
                         ui.label(RichText::new(k).font(caption()).color(muted()));
@@ -1292,7 +1336,7 @@ impl Console {
         let (heading, sub) = if connected {
             ("Starting the picture…", "Waiting for the server's screen.".to_string())
         } else if self.auto_connect {
-            ("Looking for the crash cart dongle", format!("Plug the dongle into the server's VGA and USB ports, then into {pc}."))
+            ("Looking for the crash cart dongle", format!("Plug the dongle (or an Openterface KVM-Go) into the server, then into {pc}."))
         } else {
             ("Not connected", format!("Plug the dongle into the server and {pc}, then select Connect."))
         };

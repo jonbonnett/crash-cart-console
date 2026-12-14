@@ -20,6 +20,8 @@ eframe = "0.30"
 png = "0.18"
 nusb = "0.2"
 flate2 = "1"
+# Openterface KVM-Go / Mini-KVM: their keyboard and mouse chip is a USB serial port.
+serialport = { version = "4.10", default-features = false }
 # Makes a bold instance of the Mac's variable system font, for headings.
 allsorts = { version = "0.17", default-features = false, features = ["flate2_rust"] }
 
@@ -27,8 +29,14 @@ allsorts = { version = "0.17", default-features = false, features = ["flate2_rus
 winit = "0.30"
 muda = { version = "0.17", default-features = false }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSArray", "NSGeometry", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSArray", "NSGeometry", "NSDictionary", "NSValue", "NSError", "NSObject", "objc2-core-foundation"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColor", "NSColorSpace", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication", "NSGraphics", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSFontDescriptor", "NSAlert", "NSButton", "NSControl", "NSView", "NSWorkspace", "NSAccessibility", "objc2-core-foundation"] }
+# Openterface KVM-Go / Mini-KVM: their picture comes in like a webcam's (src/capture/mac.rs).
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "objc2-core-foundation", "objc2-core-video", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureVideoDataOutput", "AVMediaFormat", "AVCaptureSessionPreset"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2-core-video", "CMSampleBuffer", "CMFormatDescription", "CMTime", "CMBase"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVBase"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # The keyboard hook, the accent colour and the Pictures folder.
@@ -47,6 +55,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 # The standard folder picker.
 rfd = { version = "0.15", default-features = false }
+# Openterface KVM-Go / Mini-KVM: their picture comes in like a webcam's (src/capture/windows.rs).
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 
 [build-dependencies]
 # Puts the icon, version details and manifest into the Windows .exe.
