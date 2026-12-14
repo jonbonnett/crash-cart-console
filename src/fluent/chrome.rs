@@ -1174,7 +1174,7 @@ impl Console {
                 let _ = state;
             },
         );
-        self.usb_devices(ui, "Everything this PC can see. The dongle shows as 152a:8460 (an Openterface KVM-Go as 345f:2132); if it isn't listed, try a powered hub or a port on the PC itself.");
+        self.usb_devices(ui, "Everything this PC can see. The dongle shows as 152a:8460 (an Openterface KVM-Go as 1a86:fe0c plus 345f:2132 or 345f:2109); if it isn't listed, try a powered hub or a port on the PC itself.");
         self.adapter_details(ui, "Dongle versions");
     }
 
@@ -1199,7 +1199,7 @@ impl Console {
             }
         });
         section(ui, "Openterface");
-        self.usb_devices(ui, "The KVM-Go shows as two devices: its video (345f:2132) and its keyboard and mouse (1a86:fe0c). Windows has the drivers for both built in.");
+        self.usb_devices(ui, "The KVM-Go shows as two devices: its video (345f:2132, or 345f:2109 on some models) and its keyboard and mouse (1a86:fe0c). Windows has the drivers for both built in.");
         self.adapter_details(ui, "Details");
     }
 

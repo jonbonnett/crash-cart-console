@@ -1100,7 +1100,7 @@ impl Console {
         });
         form_separator(ui);
         self.usb_devices(ui);
-        form_note(ui, "The dongle shows as 152a:8460 (an Openterface KVM-Go as 345f:2132). If it isn't listed, try a powered hub or a port on the Mac itself.");
+        form_note(ui, "The dongle shows as 152a:8460 (an Openterface KVM-Go as 1a86:fe0c plus 345f:2132 or 345f:2109). If it isn't listed, try a powered hub or a port on the Mac itself.");
         self.adapter_details(ui, "Dongle:");
     }
 
@@ -1125,7 +1125,7 @@ impl Console {
         }
         form_separator(ui);
         self.usb_devices(ui);
-        form_note(ui, "The KVM-Go shows as two devices: its video (345f:2132) and its keyboard and mouse (1a86:fe0c).");
+        form_note(ui, "The KVM-Go shows as two devices: its video (345f:2132, or 345f:2109 on some models) and its keyboard and mouse (1a86:fe0c).");
         self.adapter_details(ui, "KVM:");
     }
 

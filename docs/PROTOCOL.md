@@ -169,7 +169,7 @@ Not the dongle's protocol at all: the KVM-Go is two standard USB devices.
 
 | Part | USB id | What the computer sees | How the app uses it |
 |---|---|---|---|
-| Video (MS2130S) | 345F:2132 | A camera (USB video class) | AVFoundation (Mac) / Media Foundation (Windows), 32-bit BGRA frames |
+| Video (MS2130S, or MS2109S on some models) | 345F:2132 or 345F:2109 | A camera (USB video class) | AVFoundation (Mac) / Media Foundation (Windows), 32-bit BGRA frames |
 | Keyboard and mouse (CH32V208) | 1A86:FE0C | A serial port | CH9329 serial protocol, 115200 baud (9600 tried if it doesn't answer) |
 
 The older Mini-KVM has video 534D:2109 (MS2109) or 345F:2130 (MS2130) and a CH9329 behind a
