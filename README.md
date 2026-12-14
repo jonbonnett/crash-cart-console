@@ -1,8 +1,8 @@
 # Crash Cart Console
 
-A Mac app and a portable Windows app for USB crash cart adapters (USB id `152a:8460`). Plug
-the adapter into a server's VGA and USB ports and into your computer, and the server's screen
-appears in a window. Your keyboard and mouse then control the server. No monitor or keyboard
+A Mac app and a portable Windows app for USB crash cart adapters (USB id `152a:8460`) and the
+Openterface KVM-Go. Plug the adapter into a server's video and USB ports and into your
+computer, and the server's screen appears in a window. Your keyboard and mouse then control the server. No monitor or keyboard
 cart needed.
 
 ![One-Tap Key menu](docs/screenshots/one-tap-key.png)
@@ -21,6 +21,8 @@ cart needed.
 - **On-screen keyboard** with the usual shortcuts (Ctrl-Alt-Del, Win+R, Alt-Tab and more).
 - **Picture controls.** Sharpness, auto-adjust, position (remembered for each screen size),
   noise filter, and sharp 1:1 pixels at 100%.
+- **Openterface KVM-Go support.** The KVM-Go (and the older Openterface Mini-KVM) works too,
+  with no support files or drivers: see below.
 - **A Mac app** that follows Apple's Human Interface Guidelines: a full menu bar, Settings
   (⌘,), the system font and colours, and light and dark mode.
 - **A Windows app** that follows Microsoft's Fluent 2 design: a command bar with a "See more"
@@ -56,6 +58,25 @@ cart needed.
   works (Options → List All Devices, `152A 8460`, WinUSB, Replace Driver). The vendor's own
   Windows app may not work with the adapter afterwards. Full steps are in
   `packaging/windows/README.txt`.
+
+### Openterface KVM-Go
+
+The [Openterface KVM-Go](https://github.com/TechxArtisanStudio) is a different kind of
+adapter: HDMI (or DP or VGA, by model) in, and two standard USB devices out, a video capture
+chip (`345f:2132`) that your computer sees as a camera and a keyboard-and-mouse chip
+(`1a86:fe0c`) that it sees as a serial port. Crash Cart Console finds it on its own; nothing
+needs installing.
+
+- **Mac:** the first time, macOS asks whether Crash Cart Console may use the camera. Allow it:
+  that's how a Mac app reads the KVM-Go's picture. (Changed your mind? System Settings →
+  Privacy & Security → Camera.) A rebuilt, ad-hoc-signed app can be asked again.
+- **Windows:** Windows has the drivers for both parts built in.
+- The picture is digital, so the Picture settings (sharpness, position, noise) and the
+  dongle's files and firmware don't apply and are hidden. The picture comes in at the largest
+  capture size up to 1920 × 1600 (normally 1920 × 1080), scaled by the KVM-Go from whatever the
+  server sends.
+- The older Openterface Mini-KVM (`534d:2109` or `345f:2130`, with a CH340 serial chip) uses
+  the same keyboard-and-mouse protocol and should work the same way.
 
 ## Building
 
@@ -111,6 +132,8 @@ the run's **Artifacts**.
 | `src/platform.rs` | Words that differ between Mac and Windows |
 | `src/proto.rs` | The adapter's protocol and the video tile decoder |
 | `src/usbdev.rs` | The USB connection (commands, replies and video stream) |
+| `src/openterface.rs` | Openterface KVM-Go: finds it, and turns the app's key and mouse messages into its serial protocol |
+| `src/capture/` | Openterface KVM-Go: its picture through the system's camera support (AVFoundation on a Mac, Media Foundation on Windows) |
 | `src/usbio.rs` | Windows: the USB connection through StarTech's own driver (Thesycon USBIO) |
 | `src/windriver.rs` | Windows: the Install driver button (puts WinUSB on the adapter) |
 | `src/files.rs` | Support-file lookup and saved preferences |
@@ -130,7 +153,9 @@ by pull request, so a fix lands for both systems at once.
 
 ## Notes
 
-This project isn't affiliated with or endorsed by the adapter's manufacturer. It was written
+This project isn't affiliated with or endorsed by the adapter's manufacturer, or by
+Openterface / TechxArtisan. Its KVM-Go support is written from WCH's published CH9329 serial
+protocol, not from Openterface's own (AGPL) apps. It was written
 for interoperability with hardware the author owns. Don't redistribute the vendor's support
 files unless you're allowed to. The Windows app's icons are from Microsoft's
 [Fluent System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT licence).

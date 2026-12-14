@@ -87,6 +87,9 @@ impl Console {
             Action::ScrollLock if on => self.press_sequence(&[0x47]),
             Action::BootKey(i) if on => self.start_boot_key(i),
             Action::StopBootKey => self.repeat = None,
+            Action::AutoAdjust if on && self.openterface() => {
+                self.message = format!("The {}'s picture is digital, so it needs no adjusting.", self.adapter_name());
+            }
             Action::AutoAdjust if on => {
                 self.cmd(b'p');
                 self.message = "Adjusting the picture…".into();

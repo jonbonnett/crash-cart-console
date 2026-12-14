@@ -82,6 +82,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSCameraUsageDescription</key><string>An Openterface KVM-Go shows the server's screen to this Mac as a camera. Crash Cart Console reads it to show that screen.</string>
 </dict></plist>
 PLIST
 

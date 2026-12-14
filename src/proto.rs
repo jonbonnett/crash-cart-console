@@ -182,6 +182,35 @@ impl TileDecoder {
         out
     }
 
+    /// One row of a picture that came in whole (Openterface: a webcam-style frame), as BGRA
+    /// (or BGRX) pixels. Only the 16-pixel tiles that really changed are marked, so a still
+    /// screen costs no texture uploads, as with the dongle's own stream.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    pub fn put_bgra_row(&mut self, y: usize, row: &[u8]) {
+        if y >= FB_H {
+            return;
+        }
+        let w = (row.len() / 4).min(FB_W);
+        let start = y * FB_W * 4;
+        let dst = &mut self.rgba[start..start + w * 4];
+        let ty = y / TILE;
+        for (tx, (d, s)) in dst.chunks_mut(TILE * 4).zip(row[..w * 4].chunks(TILE * 4)).enumerate() {
+            let mut changed = false;
+            for (d, s) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
+                let px = [s[2], s[1], s[0], 255];
+                if *d != px {
+                    *d = px;
+                    changed = true;
+                }
+            }
+            if changed {
+                let r = &mut self.dirty_rows[ty];
+                r.0 = r.0.min(tx as u8);
+                r.1 = r.1.max(tx as u8);
+            }
+        }
+    }
+
     /// The top-left w x h of the picture, as tightly packed RGBA.
     pub fn crop(&self, w: usize, h: usize) -> Vec<u8> {
         let (w, h) = (w.min(FB_W), h.min(FB_H));
@@ -210,6 +239,25 @@ pub struct Status {
     pub words: u32,
     pub fps: u8,
     pub misc: [u8; 9],
+}
+
+impl Status {
+    /// The status as the dongle sends it (the reverse of `parse_status`). The Openterface
+    /// link answers the app's status requests with one of these.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut a = vec![
+            self.fpga_loaded as u8, self.fpga_powered as u8, self.kbd_type, self.km_okay as u8,
+            self.leds, self.no_video,
+        ];
+        a.extend_from_slice(&self.w.to_be_bytes());
+        a.extend_from_slice(&self.h.to_be_bytes());
+        a.extend_from_slice(&[self.hz, 1, 0]);
+        a.extend_from_slice(&self.ticks.to_be_bytes());
+        a.extend_from_slice(&self.words.to_be_bytes());
+        a.push(self.fps);
+        a.extend_from_slice(&self.misc);
+        a
+    }
 }
 
 pub fn parse_status(a: &[u8]) -> Option<Status> {
@@ -562,6 +610,32 @@ mod tests {
         assert!(!mode_is_plausible(1600, 1208, 63));
         assert!(!mode_is_plausible(1920, 1200, 63));
         assert!(!mode_is_plausible(1600, 1208, 60));
+    }
+
+    #[test]
+    fn status_round_trip() {
+        let s = Status { fpga_loaded: true, fpga_powered: true, km_okay: true, leds: 2, w: 1920, h: 1080, hz: 60,
+            ticks: 1000, words: 7, fps: 59, misc: [0, 0, 0, 0, 0, 0, 0, 1, 0], ..Default::default() };
+        let b = s.to_bytes();
+        assert_eq!(b.len(), 29);
+        let t = parse_status(&b).unwrap();
+        assert_eq!((t.w, t.h, t.hz, t.fps, t.leds, t.misc[7]), (1920, 1080, 60, 59, 2, 1));
+        assert!(t.fpga_loaded && t.fpga_powered && t.km_okay);
+    }
+
+    #[test]
+    fn whole_frame_rows_mark_only_changed_tiles() {
+        let mut d = TileDecoder::default();
+        d.take_patches(FB_W, FB_H);
+        let mut row = vec![0u8; 64 * 4];
+        row[40 * 4..40 * 4 + 4].copy_from_slice(&[10, 20, 30, 0]); // BGRX: blue 10, red 30
+        d.put_bgra_row(0, &row);
+        let p = d.take_patches(64, 16);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].x, p[0].w), (32, 16), "only the tile holding x=40 changed");
+        assert_eq!(&d.rgba[40 * 4..40 * 4 + 4], &[30, 20, 10, 255]);
+        d.put_bgra_row(0, &row);
+        assert!(d.take_patches(64, 16).is_empty(), "the same row again changes nothing");
     }
 
     #[test]

@@ -169,6 +169,20 @@ pub enum DevEvent {
     Reply(u8, Vec<u8>),
     Gone(String),
     Log(String),
+    /// The adapter's details for Settings (the Openterface link sends these itself; the
+    /// dongle's come in its `V` reply).
+    Versions(Vec<(String, String)>),
+    /// Something the user has to fix before it can work (e.g. no permission to read the
+    /// Openterface's picture): stop trying by ourselves and show this.
+    Stop(String),
+}
+
+/// Which adapter is on the other end. The app speaks the StarTech dongle's messages to both;
+/// the Openterface link (`openterface.rs`) turns them into its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    StarTech,
+    Openterface,
 }
 
 pub struct Dongle {
@@ -178,6 +192,17 @@ pub struct Dongle {
     pub fpga_sent: Arc<AtomicUsize>,
     pub high_speed: bool,
     pub paused: Arc<AtomicBool>,
+    pub kind: Kind,
+    /// Short name for messages: "dongle" or "KVM-Go".
+    pub name: &'static str,
+}
+
+/// What a scan found: the StarTech dongle, or an Openterface (video chip and, usually, its
+/// keyboard and mouse chip).
+#[allow(clippy::large_enum_variant)] // one at a time, briefly
+pub enum Found {
+    StarTech(nusb::DeviceInfo),
+    Openterface(crate::openterface::Found),
 }
 
 
@@ -190,13 +215,17 @@ pub struct Seen {
 }
 
 /// Every USB device the computer sees, wherever it is plugged in (directly or behind any
-/// number of hubs), plus the dongle if it's among them.
-pub fn scan() -> (Option<nusb::DeviceInfo>, Vec<Seen>) {
+/// number of hubs), plus the adapter if it's among them (the StarTech dongle first).
+pub fn scan() -> (Option<Found>, Vec<Seen>) {
     let Ok(list) = nusb::list_devices().wait() else { return (None, Vec::new()) };
+    let list: Vec<nusb::DeviceInfo> = list.collect();
+    let ids: Vec<(u16, u16)> = list.iter().map(|d| (d.vendor_id(), d.product_id())).collect();
     let mut found = None;
     let mut seen = Vec::new();
     for d in list {
-        let ours = d.vendor_id() == proto::USB_VENDOR && d.product_id() == proto::USB_PRODUCT;
+        let openterface = crate::openterface::is_part(d.vendor_id(), d.product_id(), &ids);
+        let dongle = d.vendor_id() == proto::USB_VENDOR && d.product_id() == proto::USB_PRODUCT;
+        let ours = dongle || openterface;
         let same_maker = d.vendor_id() == proto::USB_VENDOR;
         let speed = match d.speed() {
             Some(nusb::Speed::Low) => "low speed",
@@ -215,9 +244,12 @@ pub fn scan() -> (Option<nusb::DeviceInfo>, Vec<Seen>) {
             ours,
             same_maker,
         });
-        if ours && found.is_none() {
-            found = Some(d);
+        if dongle && found.is_none() {
+            found = Some(Found::StarTech(d));
         }
+    }
+    if found.is_none() {
+        found = crate::openterface::find(&ids).map(Found::Openterface);
     }
     seen.sort_by_key(|s| (!s.ours, !s.same_maker, s.label.clone()));
     (found, seen)
@@ -414,7 +446,26 @@ impl Dongle {
             });
         }
 
-        Ok(Dongle { tx, events, alive, fpga_sent, high_speed, paused })
+        Ok(Dongle { tx, events, alive, fpga_sent, high_speed, paused, kind: Kind::StarTech, name: "dongle" })
+    }
+
+    /// A link to some other adapter: its own threads take the app's messages from `rx` and
+    /// send events back on `etx`; `alive` going false tells them to stop.
+    pub fn other(kind: Kind, name: &'static str) -> (Dongle, Receiver<Vec<u8>>, Sender<DevEvent>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (etx, events) = mpsc::channel::<DevEvent>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let d = Dongle {
+            tx,
+            events,
+            alive: alive.clone(),
+            fpga_sent: Arc::new(AtomicUsize::new(0)),
+            high_speed: true,
+            paused: Arc::new(AtomicBool::new(false)),
+            kind,
+            name,
+        };
+        (d, rx, etx, alive)
     }
 
     pub fn send(&self, msg: Vec<u8>) {
@@ -435,10 +486,10 @@ impl Drop for Dongle {
 mod tests {
     #[test]
     fn scan_lists_devices_without_failing() {
-        let (dongle, seen) = super::scan();
+        let (found, seen) = super::scan();
         for s in &seen {
             println!("{}{}", if s.ours { "* " } else { "  " }, s.label);
         }
-        println!("dongle present: {}", dongle.is_some());
+        println!("adapter present: {}", found.is_some());
     }
 }

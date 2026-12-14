@@ -163,3 +163,34 @@ is treated as bogus and dropped. (`adapter.rxHandler`)
   engine reset, then `g`, `i`, `s`), up to twice 4 s apart; if the mode is still misread it
   loads the FPGA again (what a replug does). It stops at the first step that gives a normal
   mode and gives up on that mode after the reload, with a message.
+
+## Openterface KVM-Go (a second kind of adapter)
+Not the dongle's protocol at all: the KVM-Go is two standard USB devices.
+
+| Part | USB id | What the computer sees | How the app uses it |
+|---|---|---|---|
+| Video (MS2130S) | 345F:2132 | A camera (USB video class) | AVFoundation (Mac) / Media Foundation (Windows), 32-bit BGRA frames |
+| Keyboard and mouse (CH32V208) | 1A86:FE0C | A serial port | CH9329 serial protocol, 115200 baud (9600 tried if it doesn't answer) |
+
+The older Mini-KVM has video 534D:2109 (MS2109) or 345F:2130 (MS2130) and a CH9329 behind a
+CH340 serial chip (1A86:7523). A lone CH340 is ignored: it's a common chip.
+
+CH9329 frames: `57 AB 00 cmd len data… sum`, sum = low byte of the total of every byte before
+it. Replies use cmd | 0x80 (cmd | 0xC0 for an error).
+- `01` get info, no data. Reply `81`: chip version, server USB connected (1), lights (bit 0 Num,
+  1 Caps, 2 Scroll: the same bits as the dongle's), 5 reserved.
+- `02` keyboard, 8 bytes: modifier bits (bit n = HID 0xE0+n), 0, up to six HID key codes.
+- `04` absolute mouse, 7 bytes: `02`, buttons, x (u16 LE, 0-4095), y (u16 LE, 0-4095), wheel.
+- `05` relative mouse, 5 bytes: `01`, buttons, dx (i8), dy (i8), wheel.
+- Wheel: notches as i8, positive = up (the app's 120-per-notch, up-negative value is turned
+  around).
+
+How it fits the app (`src/openterface.rs`, `src/capture/`): the console still speaks the
+dongle's messages. The Openterface link turns `k` and `m` into CH9329 reports (it keeps the
+held keys, since each report is the whole keyboard), answers `s` with a dongle-style `S`
+status (FPGA "loaded", no_video 0 while frames arrive, size and rate of the capture format,
+lights and "keyboard okay" from the info reply, misc settings echoed back so relative mouse
+mode works), answers `v` with its own details, and ignores the dongle-only commands (FPGA,
+firmware, phase, DDC, video reset). Frames go into the same picture buffer as the dongle's
+tiles, a row at a time, and only the 16 x 16 tiles that changed are marked for the screen.
+
