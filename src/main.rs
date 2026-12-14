@@ -1,4 +1,6 @@
 //! Crash Cart Console: the server's screen in its own window, with the dongle on USB.
+//! The same code builds the Mac app and the portable Windows app; the few places they differ
+//! are marked with `cfg(windows)` / `cfg(target_os = "macos")`.
 //!
 //! Usage:
 //!   crash-cart-console                 open the console window
@@ -6,13 +8,26 @@
 //!   --quit-after <seconds>             close by itself after this long (for tests)
 //!   --screenshot <file.png>            draw ~120 frames, save the window as PNG, quit
 
+// A Windows release build is a window app: no console window opens behind it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod console;
 mod files;
 mod macmenu;
 mod native;
+mod platform;
 mod proto;
+// Mac (and Linux): Apple's look. Windows: Fluent 2. Build with `--features fluent-preview` to
+// see the Windows look on a Mac.
+#[cfg_attr(any(windows, feature = "fluent-preview"), path = "fluent/theme.rs")]
 mod theme;
 mod usbdev;
+#[cfg(windows)]
+mod winkeys;
+#[cfg(windows)]
+mod windriver;
+#[cfg(windows)]
+mod usbio;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -58,6 +73,11 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), 
 }
 
 fn main() -> eframe::Result<()> {
+    // The elevated copy started by Settings → Advanced → Install driver.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == windriver::INSTALL_ARG) {
+        std::process::exit(windriver::install_here() as i32);
+    }
     let args = parse_args();
     let data_dir = files::find_data_dir(args.data_dir);
     let quit_at = args.quit_after.map(|s| Instant::now() + Duration::from_secs(s));
@@ -67,7 +87,8 @@ fn main() -> eframe::Result<()> {
         .with_title("Crash Cart Console")
         .with_inner_size([1000.0, 700.0])
         .with_min_inner_size([640.0, 420.0]);
-    // Our own icon for the Dock while running (otherwise the toolkit shows its default "e").
+    // Our own icon for the Dock or taskbar while running (otherwise the toolkit shows its
+    // default "e").
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/macos/icon.png")) {
         viewport = viewport.with_icon(icon);
     }
@@ -90,6 +111,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
+            #[cfg(windows)]
+            winkeys::start(&cc.egui_ctx);
             Ok(Box::new(console::Console::new(data_dir, screenshot, quit_at)))
         }),
     )

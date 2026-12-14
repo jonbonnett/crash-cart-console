@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Bezel and stand -->
+  <rect x="176" y="230" width="672" height="460" rx="45" fill="#FFFFFF"/>
+  <rect x="470" y="683" width="84" height="100" rx="7" fill="#FFFFFF"/>
+  <rect x="363" y="771" width="298" height="44" rx="22" fill="#FFFFFF"/>
+  <!-- Screen -->
+  <rect x="219" y="272" width="586" height="376" rx="20" fill="#1C1F24"/>
+</svg>

@@ -44,6 +44,26 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
+# The Liquid Glass icon for macOS 26 and later, from the Icon Composer file. This needs
+# Xcode 26 or later; without it the app keeps the icon above, which every macOS can show.
+ICON_NAME_KEY=""
+if xcrun --find actool >/dev/null 2>&1; then
+  ASSETS="$WORK/assets"
+  mkdir -p "$ASSETS"
+  if xcrun actool packaging/macos/AppIcon.icon --compile "$ASSETS" --platform macosx \
+       --minimum-deployment-target 11.0 --app-icon AppIcon \
+       --output-partial-info-plist "$WORK/icon-info.plist" >"$WORK/actool.log" 2>&1 \
+     && [ -f "$ASSETS/Assets.car" ]; then
+    cp "$ASSETS/Assets.car" "$APP/Contents/Resources/Assets.car"
+    ICON_NAME_KEY="<key>CFBundleIconName</key><string>AppIcon</string>"
+    echo "Added the Liquid Glass icon."
+  else
+    echo "Couldn't build the Liquid Glass icon (see $WORK/actool.log); using the standard icon."
+  fi
+else
+  echo "Xcode isn't installed, so the app uses the standard icon (no Liquid Glass icon)."
+fi
+
 # 3. The app's description for macOS.
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +74,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>local.crashcart.console</string>
   <key>CFBundleExecutable</key><string>$BIN</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  $ICON_NAME_KEY
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -76,7 +97,15 @@ cp -R "$APP" "$DMG_DIR/"
 ln -s /Applications "$DMG_DIR/Applications"
 DMG="$OUT/$NAME $VERSION.dmg"
 [ -e "$DMG" ] && mv "$DMG" "$OUT/.old-$$.dmg" && rm "$OUT/.old-$$.dmg"
-hdiutil create -volname "$NAME" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG" >/dev/null
+# macOS 26 and later make disk images with `diskutil image` (hdiutil's create is deprecated
+# there); older Macs, or a failed attempt, use hdiutil.
+if diskutil image --help >/dev/null 2>&1 \
+   && diskutil image create from --format UDZO --volumeName "$NAME" "$DMG_DIR" "$DMG" >/dev/null 2>&1; then
+  :
+else
+  rm -f "$DMG"
+  hdiutil create -volname "$NAME" -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG" >/dev/null
+fi
 ZIP="$OUT/CrashCartConsole-mac-$VERSION.zip"
 (cd "$OUT" && ditto -c -k --keepParent "$NAME.app" "$(basename "$ZIP")")
 mv "$WORK" "$OUT/.old-$$" && rm -r "$OUT/.old-$$"

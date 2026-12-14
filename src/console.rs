@@ -1,15 +1,20 @@
-//! The console window: the server's screen and the logic behind the controls. The Mac-style
-//! chrome (toolbar, Settings window, keyboard viewer, alerts) is in `chrome`, the menu bar in
-//! `macmenu`, the dongle's protocol in `proto` and the USB link in `usbdev`.
+//! The console window: the server's screen and the logic behind the controls. The chrome
+//! (toolbar, Settings window, keyboard viewer, alerts) is in `chrome`: the Mac look in
+//! `chrome.rs`, the Windows (Fluent 2) look in `fluent/chrome.rs`. What the commands do is in
+//! `commands`, the Mac menu bar in `macmenu`, the dongle's protocol in `proto` and the USB link
+//! in `usbdev`.
 
-#[path = "chrome.rs"]
+#[cfg_attr(not(any(windows, feature = "fluent-preview")), path = "chrome.rs")]
+#[cfg_attr(any(windows, feature = "fluent-preview"), path = "fluent/chrome.rs")]
 mod chrome;
+#[path = "commands.rs"]
+mod commands;
 
 use crate::proto::{self, Status, TileDecoder, FB_H, FB_W};
 use crate::files;
 use crate::macmenu::MacMenu;
 use crate::theme::{accent, alpha, bg, good, muted, text, warn};
-use chrome::SettingsTab;
+use commands::SettingsTab;
 use crate::usbdev::{self, DevEvent, Dongle};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +61,19 @@ struct DevState {
     vmode_text: Option<String>,
 }
 
+/// Steps the app takes, on its own, when the dongle reports a picture size no server sends
+/// (it measured the signal while the server was switching modes). See `check_mode_fix`.
+struct ModeFix {
+    /// The misread mode, as `mode_key` writes it.
+    key: String,
+    /// 0 and 1: reset the video engine; 2: load the FPGA again (what a replug does); 3: give up.
+    step: u8,
+    /// When to take the next step.
+    at: Instant,
+    /// Give up waiting when the picture stays away this long.
+    started: Instant,
+}
+
 pub struct Console {
     decoder: Arc<Mutex<TileDecoder>>,
     dongle: Option<Dongle>,
@@ -78,8 +96,14 @@ pub struct Console {
     usb_seen: Vec<usbdev::Seen>,
     toast_text: String,
     toast_at: Instant,
+    /// Why the connection last dropped by itself, shown as the toolbar status's help tag
+    /// rather than as a notice (it happens every time the server restarts).
+    quiet_note: String,
     status_retry: Option<Instant>,
     last_status_poll: Instant,
+    mode_fix: Option<ModeFix>,
+    /// Misread modes the automatic fix couldn't clear, so it isn't tried again and again.
+    mode_fix_gave_up: BTreeSet<String>,
     // keyboard
     kb_focus: bool,
     held: BTreeSet<u8>,
@@ -136,6 +160,9 @@ pub struct Console {
     popup: u8,
     popup_rect: Option<Rect>,
     type_button: Option<Rect>,
+    /// The Mac Settings window's height (fits its pane); Windows Settings is resizable.
+    #[cfg_attr(any(windows, feature = "fluent-preview"), allow(dead_code))]
+    settings_height: f32,
     /// The Settings choices as last written to the preferences file.
     saved_prefs: String,
 }
@@ -169,8 +196,11 @@ impl Console {
             usb_seen: Vec::new(),
             toast_text: String::new(),
             toast_at: Instant::now(),
+            quiet_note: String::new(),
             status_retry: None,
             last_status_poll: Instant::now(),
+            mode_fix: None,
+            mode_fix_gave_up: BTreeSet::new(),
             kb_focus: false,
             held: BTreeSet::new(),
             prev_mods: [false; 4],
@@ -221,6 +251,7 @@ impl Console {
             popup: 0,
             popup_rect: None,
             type_button: None,
+            settings_height: 330.0,
             saved_prefs: String::new(),
         }
     }
@@ -247,7 +278,10 @@ impl Console {
             if by_hand {
                 let why = match other {
                     Some(l) => format!("Found a device from the same maker, but not the crash cart dongle:\n{l}"),
-                    None => "No dongle found. Check both cables. On a USB hub, try a powered hub\nor a port directly on this Mac (the dongle needs full power).\nSettings → USB devices shows everything this Mac can see.".into(),
+                    None => format!(
+                        "No dongle found. Check both cables. On a USB hub, try a powered hub\nor a port directly on {pc} (the dongle needs full power).\nSettings → USB devices shows everything {pc} can see.",
+                        pc = crate::platform::THIS_COMPUTER
+                    ),
                 };
                 self.overlay = Some(why.clone());
                 self.message = why.lines().next().unwrap_or("").into();
@@ -272,7 +306,9 @@ impl Console {
             Ok(d) => {
                 self.open_failures = 0;
                 self.st = DevState { no_video: 99, need_versions: true, ..Default::default() };
+                self.mode_fix = None;
                 self.dongle = Some(d);
+                self.quiet_note.clear();
                 self.overlay = Some("Connecting…".into());
                 // Start-up: (Linux mode), versions, status.
                 if cfg!(target_os = "linux") {
@@ -291,7 +327,9 @@ impl Console {
                 self.message = format!("Found the dongle but couldn't open it yet: {e} Retrying…");
                 if by_hand || self.open_failures >= 3 {
                     self.overlay = Some(format!(
-                        "Found the dongle but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on this Mac."
+                        "Found the dongle but couldn't open it.\n{e}\nStill trying. If it's on a hub, try a powered hub\nor a port directly on {}.{}",
+                        crate::platform::THIS_COMPUTER,
+                        usbdev::DRIVER_HINT
                     ));
                 }
             }
@@ -321,7 +359,14 @@ impl Console {
                 DevEvent::Reply(c, a) => self.on_reply(c, &a),
                 DevEvent::Log(t) => self.message = t,
                 DevEvent::Gone(why) => {
+                    // Lost by itself (unplugged, or the server powered off): no notice, just
+                    // go back to looking for it, which the window and toolbar already show.
+                    let note = why.lines().next().unwrap_or("").to_string();
+                    let message = std::mem::take(&mut self.message);
                     self.disconnect(&why);
+                    self.overlay = None;
+                    self.message = message;
+                    self.quiet_note = note;
                     self.auto_connect = true;
                     self.last_scan = Instant::now(); // give it a moment before reconnecting
                 }
@@ -345,6 +390,7 @@ impl Console {
                 self.cmd(b's');
             }
         }
+        self.check_mode_fix();
         // FPGA load progress, then the 2 s settle.
         if self.st.fpga_loading {
             if let Some(d) = &self.dongle {
@@ -486,6 +532,9 @@ impl Console {
                 self.decoder.lock().unwrap().mark_all();
             }
         }
+        if s.no_video == 0 {
+            self.watch_mode();
+        }
         self.st.km_okay = s.km_okay;
         self.st.leds = s.leds;
         self.st.kbd_type = Some(s.kbd_type);
@@ -493,6 +542,87 @@ impl Console {
         self.st.fpga_loaded = s.fpga_loaded;
         if self.st.fpga_powered && self.st.need_versions {
             self.cmd(b'v');
+        }
+    }
+
+    /// Called with each status while there's a picture: notices a misread mode (or that one
+    /// has cleared up).
+    fn watch_mode(&mut self) {
+        let key = self.mode_key();
+        if proto::mode_is_plausible(self.st.w, self.st.h, self.st.hz) {
+            if let Some(f) = self.mode_fix.take() {
+                if f.step > 0 {
+                    self.message = format!("Picture size fixed: {} × {} · {} Hz.", self.st.w, self.st.h, self.st.hz);
+                }
+            }
+            return;
+        }
+        if self.mode_fix_gave_up.contains(&key) || self.mode_fix.as_ref().is_some_and(|f| f.key == key) {
+            return;
+        }
+        // Give the server a moment to settle on its mode first: during boot it can switch
+        // several times, and the dongle often catches up by itself.
+        let now = Instant::now();
+        self.mode_fix = Some(ModeFix { key, step: 0, at: now + Duration::from_millis(2000), started: now });
+    }
+
+    /// When the dongle keeps reporting a mode no server sends (e.g. 1600 × 1208 at 63 Hz right
+    /// after Linux takes over the screen), make it measure the signal again, the way unplugging
+    /// and plugging it back in does: first reset its video engine (twice, a few seconds apart),
+    /// then, if that doesn't do it, load its FPGA again. Stops at the first step that works.
+    fn check_mode_fix(&mut self) {
+        let Some(f) = &self.mode_fix else { return };
+        let now = Instant::now();
+        if now < f.at || !self.connected() || self.st.fpga_loading || self.installing_until.is_some() {
+            return;
+        }
+        // Still waiting for the picture (it goes away for a moment after a reset or a reload).
+        if self.st.no_video != 0 || self.mode_key() != f.key {
+            if now.duration_since(f.started) > Duration::from_secs(45) {
+                self.mode_fix = None;
+            }
+            return;
+        }
+        let (key, step) = (f.key.clone(), f.step);
+        let shown = format!("{} × {} · {} Hz", self.st.w, self.st.h, self.st.hz);
+        let next = match step {
+            0 | 1 => {
+                self.message = format!("The dongle reports {shown}, which looks misread. Resetting its video…");
+                self.cmd(b'r');
+                let at = now + Duration::from_millis(500);
+                for m in *b"gis" {
+                    self.scheduled.push((at, vec![m]));
+                }
+                self.decoder.lock().unwrap().mark_all();
+                Some(now + Duration::from_secs(4))
+            }
+            2 => {
+                self.message = format!("The dongle still reports {shown}. Reloading its picture engine…");
+                // What a replug does: the FPGA starts afresh and measures the signal again.
+                self.st.fpga_loaded = false;
+                self.st.no_video = 99;
+                self.st.w = 0;
+                self.st.h = 0;
+                self.st.hz = 0;
+                self.load_fpga();
+                if self.st.fpga_loading { Some(now + Duration::from_secs(6)) } else { None }
+            }
+            _ => None,
+        };
+        match next {
+            Some(at) => {
+                if let Some(f) = &mut self.mode_fix {
+                    f.step = step + 1;
+                    f.at = at;
+                }
+            }
+            None => {
+                self.mode_fix = None;
+                self.mode_fix_gave_up.insert(key);
+                self.message = format!(
+                    "The dongle reports {shown}, which looks misread. If the picture is cut off, unplug the dongle and plug it back in."
+                );
+            }
         }
     }
 
@@ -622,6 +752,18 @@ impl Console {
 
     /// Keys typed on this computer go to the server while the picture has the keyboard.
     fn take_keyboard(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            // Windows: keys come from a keyboard hook while the server has them, so the Windows
+            // key, Alt+Tab and the like reach the server instead of this PC.
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+            let want = self.kb_focus && self.connected() && focused;
+            crate::winkeys::set_active(want);
+            if want && crate::winkeys::running() {
+                self.take_hooked_keys(ctx);
+                return;
+            }
+        }
         if !self.kb_focus || !self.connected() {
             return;
         }
@@ -672,6 +814,36 @@ impl Console {
         }
     }
 
+    /// Windows: the keys the hook caught since last time, sent on to the server.
+    #[cfg(windows)]
+    fn take_hooked_keys(&mut self, ctx: &egui::Context) {
+        // The hook swallows keys before the window sees them; drop any typing that still came
+        // through (e.g. from an on-screen keyboard), so it can't trigger the app's shortcuts.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
+                | egui::Event::Cut | egui::Event::Paste(_)))
+        });
+        for (u, down) in crate::winkeys::take() {
+            if down {
+                // Held keys repeat on this PC; the server repeats them itself.
+                if !self.held.contains(&u) {
+                    self.key(u, true);
+                }
+            } else if self.held.contains(&u) {
+                self.key(u, false);
+            }
+            if [proto::LCTRL, proto::LALT, proto::LSHIFT].iter().all(|m| self.held.contains(m)) {
+                crate::winkeys::set_active(false);
+                let _ = crate::winkeys::take();
+                self.release_all();
+                self.kb_focus = false;
+                self.unlock(ctx);
+                self.message = "Released the mouse and keyboard.".into();
+                return;
+            }
+        }
+    }
+
     // ------------------------------------------------------------ mouse
     fn unlock(&mut self, ctx: &egui::Context) {
         if self.locked {
@@ -682,7 +854,10 @@ impl Console {
     }
     fn lock(&mut self, ctx: &egui::Context) {
         self.locked = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+        // Windows can't pin the pointer in place, only keep it inside the window; the moves
+        // still arrive as raw mouse movement either way.
+        let grab = if cfg!(windows) { egui::CursorGrab::Confined } else { egui::CursorGrab::Locked };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
     }
     fn flush_mouse(&mut self) {
@@ -720,7 +895,14 @@ impl Console {
                 egui::Event::MouseMoved(d) => Some(*d),
                 _ => None,
             }).fold(Vec2::ZERO, |a, d| a + d);
-            (i.pointer.latest_pos(), b, raw, i.raw_scroll_delta.y)
+            // A mouse wheel reports whole lines (one per notch); count each as a full notch here.
+            // Trackpads report points, which add up as before.
+            let wheel: f32 = i.raw.events.iter().filter_map(|e| match e {
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => Some(delta.y * 100.0),
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => Some(delta.y),
+                _ => None,
+            }).sum();
+            (i.pointer.latest_pos(), b, raw, wheel)
         });
         let on_bar = ctx.memory(|m| m.any_popup_open()) || self.popup != 0
             || pointer.is_some_and(|p| [self.bar_rect, self.vkb_rect, self.type_rect, if self.popup != 0 { self.popup_rect } else { None }].iter().flatten().any(|r| r.contains(p)));
@@ -827,7 +1009,7 @@ impl Console {
     fn snapshot(&mut self) {
         let (w, h) = self.active;
         let data = self.decoder.lock().unwrap().crop(w, h);
-        let dir = std::env::var("HOME").map(|h| PathBuf::from(h).join("Desktop")).unwrap_or_else(|_| PathBuf::from("."));
+        let dir = files::snapshot_dir();
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let path = dir.join(format!("snapshot-{t}.png"));
         let res = crate::write_png(&path, w as u32, h as u32, &data);
@@ -932,7 +1114,9 @@ impl Console {
             let bottom = self.vkb_rect.map(|r| r.min.y - 4.0).unwrap_or(avail.max.y);
             // Small notices at the bottom that fade away.
             let age = self.toast_at.elapsed().as_secs_f32();
-            if !self.toast_text.is_empty() && age < 4.0 {
+            // A notice that only repeats the status card's first line isn't shown twice.
+            let repeats_card = self.overlay.as_deref().is_some_and(|o| o.lines().next() == Some(self.toast_text.as_str()));
+            if !self.toast_text.is_empty() && age < 4.0 && !repeats_card {
                 let fade = ((4.0 - age).min(0.5) / 0.5).clamp(0.0, 1.0);
                 let galley = p.layout(self.toast_text.clone(), egui::FontId::proportional(12.5), crate::theme::hud_text().gamma_multiply(fade), 560.0);
                 let r = Rect::from_center_size(Pos2::new(avail.center().x, bottom - 56.0), galley.size() + Vec2::new(28.0, 14.0));
@@ -941,15 +1125,16 @@ impl Console {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             let hint_y = bottom - 18.0;
+            let keys = crate::platform::RELEASE_KEYS;
             let hint = if self.locked {
-                Some("Mouse captured — press left Control-Option-Shift to release it")
+                Some(format!("Mouse captured — press {keys} to release it"))
             } else if self.kb_focus && live {
-                Some("Typing goes to the server — press left Control-Option-Shift to stop")
+                Some(format!("Typing goes to the server — press {keys} to stop"))
             } else {
                 None
             };
             if let Some(h) = hint {
-                let galley = p.layout_no_wrap(h.to_string(), egui::FontId::proportional(11.5), crate::theme::hud_muted());
+                let galley = p.layout_no_wrap(h, egui::FontId::proportional(11.5), crate::theme::hud_muted());
                 let r = Rect::from_center_size(Pos2::new(avail.center().x, hint_y), galley.size() + Vec2::new(24.0, 10.0));
                 p.rect_filled(r, Rounding::same(11.0), crate::theme::hud_fill());
                 p.galley(r.min + Vec2::new(12.0, 5.0), galley, crate::theme::hud_muted());

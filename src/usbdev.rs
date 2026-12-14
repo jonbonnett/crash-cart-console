@@ -17,14 +17,25 @@ const VIDEO_READ: usize = 0xA0000;
 /// Reads kept waiting on the dongle, so it never has to pause while one is handed back.
 const VIDEO_QUEUE: usize = 4;
 
+/// Extra advice when the dongle is found but can't be opened. Windows only lets apps like this
+/// one use a USB device that has the WinUSB driver.
+pub const DRIVER_HINT: &str = if cfg!(windows) {
+    "\nOn Windows the dongle needs StarTech's driver (from their app) or WinUSB: see Settings → Advanced → USB driver."
+} else {
+    ""
+};
+
 /// Called from the USB threads to have the window redraw now.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// One of the dongle's pipes, opened as the kind its description says it is: a "bulk" or an
-/// "interrupt" pipe. Both carry the same messages; only the USB bookkeeping differs.
+/// "interrupt" pipe. Both carry the same messages; only the USB bookkeeping differs. On
+/// Windows it can also be a pipe of StarTech's own driver (see usbio.rs).
 enum Pipe<D: EndpointDirection> {
     Bulk(nusb::Endpoint<Bulk, D>),
     Int(nusb::Endpoint<Interrupt, D>),
+    #[cfg(windows)]
+    Usbio(crate::usbio::Pipe, std::marker::PhantomData<D>),
 }
 
 macro_rules! each {
@@ -32,6 +43,8 @@ macro_rules! each {
         match $pipe {
             Pipe::Bulk($ep) => $body,
             Pipe::Int($ep) => $body,
+            #[cfg(windows)]
+            Pipe::Usbio($ep, _) => $body,
         }
     };
 }
@@ -65,8 +78,91 @@ impl<D: EndpointDirection> Pipe<D> {
     }
     /// Clear a stalled pipe (no transfers may be pending).
     fn clear_halt(&mut self) {
-        each!(self, e => { let _ = e.clear_halt().wait(); })
+        match self {
+            Pipe::Bulk(e) => { let _ = e.clear_halt().wait(); }
+            Pipe::Int(e) => { let _ = e.clear_halt().wait(); }
+            #[cfg(windows)]
+            Pipe::Usbio(e, _) => e.clear_halt(),
+        }
     }
+}
+
+/// The dongle's three pipes, however they were opened, and what keeps the device open.
+struct Opened {
+    keep: Option<nusb::Device>,
+    pipes: String,
+    out: Pipe<Out>,
+    reply: Pipe<In>,
+    video: Pipe<In>,
+    how: &'static str,
+}
+
+/// Picks commands out (normally 04), video in (82) and replies in (83) from the pipes the
+/// dongle offers. Each may be a bulk or an interrupt pipe.
+#[allow(clippy::type_complexity)]
+fn pick_pipes(eps: &[(u8, TransferType)]) -> Result<((u8, TransferType), (u8, TransferType), (u8, TransferType)), String> {
+    let pipes = eps.iter().map(|(a, t)| format!("{a:02x} {t:?}")).collect::<Vec<_>>().join(", ");
+    let pick = |want: u8, is_in: bool, not: Option<u8>| {
+        eps.iter()
+            .find(|(a, _)| *a == want)
+            .or_else(|| eps.iter().find(|(a, _)| (a & 0x80 != 0) == is_in && Some(*a) != not))
+            .copied()
+    };
+    let missing = || format!("The dongle doesn't offer the expected pipes (it has: {pipes}).");
+    let out_ep = pick(proto::EP_CMD_OUT, false, None).ok_or_else(missing)?;
+    let video_ep = pick(proto::EP_VIDEO_IN, true, None).ok_or_else(missing)?;
+    let reply_ep = pick(proto::EP_REPLY_IN, true, Some(video_ep.0)).ok_or_else(missing)?;
+    Ok((out_ep, reply_ep, video_ep))
+}
+
+fn describe(eps: &[(u8, TransferType)]) -> String {
+    eps.iter().map(|(a, t)| format!("{a:02x} {t:?}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Opens the dongle with nusb (WinUSB on Windows, the system's USB stack elsewhere).
+fn open_nusb(info: &nusb::DeviceInfo) -> Result<Opened, String> {
+    let device = info.open().wait().map_err(|e| format!("Could not open the dongle: {e}"))?;
+    if device.active_configuration().is_err() {
+        let _ = device.set_configuration(1).wait();
+    }
+    let iface = device.claim_interface(0).wait().map_err(|e| {
+        let text = e.to_string();
+        if cfg!(windows) && text.contains("incompatible driver") {
+            "Windows has another driver on the dongle (probably the vendor's), not WinUSB.".to_string()
+        } else {
+            format!("Could not use the dongle ({e}). Is another program using it? Quit it and try again.")
+        }
+    })?;
+    let eps: Vec<(u8, TransferType)> = iface
+        .descriptor()
+        .map(|d| d.endpoints().map(|e| (e.address(), e.transfer_type())).collect())
+        .unwrap_or_default();
+    let pipes = describe(&eps);
+    let (out_ep, reply_ep, video_ep) = pick_pipes(&eps)?;
+    let opened = |e: String| format!("Couldn't open the dongle's {e} (it has: {pipes}).");
+    let out = Pipe::<Out>::open(&iface, out_ep.0, out_ep.1).map_err(opened)?;
+    let reply = Pipe::<In>::open(&iface, reply_ep.0, reply_ep.1).map_err(opened)?;
+    let video = Pipe::<In>::open(&iface, video_ep.0, video_ep.1).map_err(opened)?;
+    Ok(Opened { keep: Some(device), pipes, out, reply, video, how: if cfg!(windows) { "WinUSB" } else { "USB" } })
+}
+
+/// Opens the dongle through StarTech's own driver (Windows, when that driver is on it).
+#[cfg(windows)]
+fn open_usbio(path: Vec<u16>) -> Result<Opened, String> {
+    use crate::usbio;
+    let dev = usbio::Device::open(path)?;
+    let eps: Vec<(u8, TransferType)> = dev
+        .endpoints
+        .iter()
+        .map(|e| (e.address, if e.interrupt { TransferType::Interrupt } else { TransferType::Bulk }))
+        .collect();
+    let pipes = describe(&eps);
+    let (out_ep, reply_ep, video_ep) = pick_pipes(&eps)?;
+    let opened = |e: String| format!("Couldn't open the dongle's {e} (it has: {pipes}).");
+    let out = Pipe::<Out>::Usbio(usbio::Pipe::open(&dev, out_ep.0).map_err(opened)?, std::marker::PhantomData);
+    let reply = Pipe::<In>::Usbio(usbio::Pipe::open(&dev, reply_ep.0).map_err(opened)?, std::marker::PhantomData);
+    let video = Pipe::<In>::Usbio(usbio::Pipe::open(&dev, video_ep.0).map_err(opened)?, std::marker::PhantomData);
+    Ok(Opened { keep: None, pipes, out, reply, video, how: "StarTech's driver" })
 }
 
 pub enum DevEvent {
@@ -133,34 +229,16 @@ fn gone_kind(e: &TransferError) -> bool {
 
 impl Dongle {
     pub fn open(info: &nusb::DeviceInfo, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Result<Dongle, String> {
-        let device = info.open().wait().map_err(|e| format!("Could not open the dongle: {e}"))?;
-        if device.active_configuration().is_err() {
-            let _ = device.set_configuration(1).wait();
-        }
-        let iface = device.claim_interface(0).wait().map_err(|e| {
-            format!("Could not use the dongle ({e}). Is another program using it? Quit it and try again.")
-        })?;
-        // Find the three pipes from the dongle's own description: commands out (normally 04),
-        // video in (82) and replies in (83). Each may be a bulk or an interrupt pipe.
-        let eps: Vec<(u8, TransferType)> = iface
-            .descriptor()
-            .map(|d| d.endpoints().map(|e| (e.address(), e.transfer_type())).collect())
-            .unwrap_or_default();
-        let pipes = eps.iter().map(|(a, t)| format!("{a:02x} {t:?}")).collect::<Vec<_>>().join(", ");
-        let pick = |want: u8, is_in: bool, not: Option<u8>| {
-            eps.iter()
-                .find(|(a, _)| *a == want)
-                .or_else(|| eps.iter().find(|(a, _)| (a & 0x80 != 0) == is_in && Some(*a) != not))
-                .copied()
+        // On Windows, use StarTech's driver when it's on the dongle, so the vendor's app
+        // keeps working too; otherwise WinUSB.
+        #[cfg(windows)]
+        let opened = match crate::usbio::find() {
+            Some(path) => open_usbio(path)?,
+            None => open_nusb(info)?,
         };
-        let missing = || format!("The dongle doesn't offer the expected pipes (it has: {pipes}).");
-        let out_ep = pick(proto::EP_CMD_OUT, false, None).ok_or_else(missing)?;
-        let video_ep = pick(proto::EP_VIDEO_IN, true, None).ok_or_else(missing)?;
-        let reply_ep = pick(proto::EP_REPLY_IN, true, Some(video_ep.0)).ok_or_else(missing)?;
-        let opened = |e: String| format!("Couldn't open the dongle's {e} (it has: {pipes}).");
-        let mut out = Pipe::<Out>::open(&iface, out_ep.0, out_ep.1).map_err(opened)?;
-        let mut reply = Pipe::<In>::open(&iface, reply_ep.0, reply_ep.1).map_err(opened)?;
-        let mut video = Pipe::<In>::open(&iface, video_ep.0, video_ep.1).map_err(opened)?;
+        #[cfg(not(windows))]
+        let opened = open_nusb(info)?;
+        let Opened { keep: device, pipes, mut out, mut reply, mut video, how } = opened;
         // A dongle unplugged mid-stream can leave its pipes halted.
         out.clear_halt();
         reply.clear_halt();
@@ -174,7 +252,7 @@ impl Dongle {
         let paused = Arc::new(AtomicBool::new(false));
         decoder.lock().unwrap().reset_partial();
         let _ = etx.send(DevEvent::Log(format!(
-            "Dongle opened ({} speed; pipes {pipes}).",
+            "Dongle opened through {how} ({} speed; pipes {pipes}).",
             if high_speed { "high" } else { "full" }
         )));
 
@@ -243,8 +321,11 @@ impl Dongle {
                         }
                         Err(e) => {
                             errors += 1;
+                            // The dongle stops answering for a while when the server
+                            // powers off or restarts. Give up on this connection and let the
+                            // app quietly open it again.
                             if errors > 20 {
-                                gone(format!("USB reply reader stopped: {e}"));
+                                gone(format!("The dongle stopped answering ({e})."));
                                 break;
                             }
                             thread::sleep(Duration::from_millis(100 << errors.min(4)));

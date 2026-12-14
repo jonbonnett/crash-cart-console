@@ -9,6 +9,32 @@ pub const FPGA_FILE: &str = "usbip.fgz";
 /// Optional: the firmware image, used to check whether the dongle is up to date.
 pub const FIRMWARE_FILE: &str = "cc.fc5";
 
+/// The settings file. Windows: beside the app when it can write there (so the app and its
+/// settings travel together on a USB stick), otherwise in %APPDATA%\Crash Cart Console.
+#[cfg(windows)]
+fn prefs_path() -> Option<PathBuf> {
+    let beside = exe_dir().map(|d| d.join("Crash Cart Console settings.txt"));
+    let roaming = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Crash Cart Console").join("settings.txt"));
+    // Whichever already holds settings wins; a new one goes beside the app if it can.
+    if let Some(p) = [&beside, &roaming].into_iter().flatten().find(|p| p.is_file()) {
+        return Some(p.clone());
+    }
+    match beside {
+        Some(p) if std::fs::OpenOptions::new().append(true).create(true).open(&p).is_ok() => {
+            let _ = std::fs::remove_file(&p); // only checking it can be written
+            Some(p)
+        }
+        _ => roaming,
+    }
+}
+
+/// The folder the app itself is in.
+#[cfg(windows)]
+fn exe_dir() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+#[cfg(not(windows))]
 fn prefs_path() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var("HOME").ok()?);
     let dir = if cfg!(target_os = "macos") {
@@ -66,16 +92,78 @@ fn has_fpga(dir: &Path) -> bool {
 
 /// The support-file folder: the one given on the command line, the one chosen before,
 /// or the first usual place that has the files.
+#[allow(clippy::needless_return)] // each system returns from its own block
 pub fn find_data_dir(given: Option<PathBuf>) -> Option<PathBuf> {
     let mut places: Vec<PathBuf> = given.into_iter().collect();
     places.extend(read_pref("data_dir").map(PathBuf::from));
     places.extend(std::env::var("CRASHCART_DATA").ok().map(PathBuf::from));
-    places.push(PathBuf::from("/Applications/USB Crash Cart Adapter.app/Contents/Resources/data"));
-    if let Ok(home) = std::env::var("HOME") {
-        places.push(Path::new(&home).join("Applications/USB Crash Cart Adapter.app/Contents/Resources/data"));
-        places.push(Path::new(&home).join(".crashcart"));
+    #[cfg(windows)]
+    {
+        // Portable: the files can sit beside the app, or in a "data" folder beside it.
+        if let Some(dir) = exe_dir() {
+            places.push(dir.join("data"));
+            places.push(dir.clone());
+        }
+        if let Some(found) = places.iter().find(|d| has_fpga(d)) {
+            return Some(found.clone());
+        }
+        // The vendor's own Windows app, wherever it was installed under Program Files.
+        return vendor_app_folders().into_iter().find_map(|d| find_fpga_under(&d, 3));
     }
-    places.into_iter().find(|d| has_fpga(d))
+    #[cfg(not(windows))]
+    {
+        places.push(PathBuf::from("/Applications/USB Crash Cart Adapter.app/Contents/Resources/data"));
+        if let Ok(home) = std::env::var("HOME") {
+            places.push(Path::new(&home).join("Applications/USB Crash Cart Adapter.app/Contents/Resources/data"));
+            places.push(Path::new(&home).join(".crashcart"));
+        }
+        places.into_iter().find(|d| has_fpga(d))
+    }
+}
+
+/// Folders under Program Files whose name suggests the vendor's crash cart app.
+#[cfg(windows)]
+fn vendor_app_folders() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        let Some(root) = std::env::var_os(var).map(PathBuf::from) else { continue };
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.contains("crash cart") || name.contains("crashcart") || name.contains("startech") {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+/// The first folder at most `depth` levels down that holds the picture engine file.
+#[cfg(windows)]
+fn find_fpga_under(dir: &Path, depth: u32) -> Option<PathBuf> {
+    if has_fpga(dir) {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 {
+        return None;
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .find_map(|e| find_fpga_under(&e.path(), depth - 1))
+}
+
+/// Where snapshots are saved: the Desktop on a Mac, the Pictures folder on Windows (where
+/// Windows keeps screenshots too).
+pub fn snapshot_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(p) = crate::native::pictures_folder() {
+        return p;
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let sub = if cfg!(windows) { "Pictures" } else { "Desktop" };
+    home.map(|h| h.join(sub)).unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Use this folder from now on. Returns false when it doesn't hold the picture engine file.

@@ -3,13 +3,13 @@
 //! Advanced tabs, a HUD keyboard viewer, alerts, and the empty state.
 
 use super::*;
-use crate::macmenu::{Action, MenuState};
+use crate::macmenu::Action;
 use crate::native;
 use crate::theme::{
-    default_button, hud_frame, hud_key, hud_key_hi, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
+    bold, default_button, hud_frame, hud_key, hud_key_hi, hud_modkey, hud_muted, hud_style, hud_text, push_button, tertiary, video_bg,
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Icon {
     Keyboard,
     Text,
@@ -23,11 +23,67 @@ pub(super) enum Icon {
     Display,
     Picture,
     Advanced,
+    Close,
 }
 
-/// Simple line icons in the spirit of SF Symbols (drawn, since the symbols themselves can't be
-/// bundled).
-pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
+impl Icon {
+    /// The SF Symbols for this icon, best first: later names are for older versions of macOS.
+    fn symbols(self) -> &'static [&'static str] {
+        match self {
+            Icon::Keyboard => &["keyboard"],
+            Icon::Text => &["character.cursor.ibeam", "textformat"],
+            Icon::Tap => &["hand.tap", "hand.point.up.left"],
+            Icon::Fit => &["rectangle.arrowtriangle.2.inward", "arrow.down.right.and.arrow.up.left"],
+            Icon::ActualSize => &["1.magnifyingglass"],
+            Icon::FullScreen => &["arrow.up.left.and.arrow.down.right"],
+            Icon::ExitFullScreen => &["arrow.down.right.and.arrow.up.left"],
+            Icon::Gear => &["gearshape"],
+            Icon::More => &["ellipsis"],
+            Icon::Display => &["display"],
+            Icon::Picture => &["photo"],
+            Icon::Advanced => &["slider.horizontal.3"],
+            Icon::Close => &["xmark.circle.fill"],
+        }
+    }
+}
+
+thread_local! {
+    /// SF Symbols already drawn: (icon, size in device pixels × 4) → texture and size in points.
+    static SYMBOLS: std::cell::RefCell<std::collections::HashMap<(Icon, u32), Option<(egui::TextureHandle, Vec2)>>> =
+        Default::default();
+}
+
+/// Draw the icon as the Mac's own SF Symbol at `pt` points. False when the symbol isn't
+/// available (not a Mac, or an older macOS), so the caller can draw its own.
+fn paint_symbol(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, pt: f32) -> bool {
+    let ctx = p.ctx().clone();
+    let ppp = ctx.pixels_per_point();
+    let key = (icon, (pt * ppp * 4.0).round() as u32);
+    let tex = SYMBOLS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let (w, h, alpha) = icon.symbols().iter().find_map(|n| native::symbol_alpha(n, pt, ppp))?;
+                let rgba: Vec<u8> = alpha.iter().flat_map(|a| [255, 255, 255, *a]).collect();
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let t = ctx.load_texture(format!("symbol-{:?}-{}", key.1, icon.symbols()[0]), img, egui::TextureOptions::LINEAR);
+                Some((t, Vec2::new(w as f32, h as f32) / ppp))
+            })
+            .clone()
+    });
+    let Some((t, size)) = tex else { return false };
+    let at = Rect::from_center_size(r.center(), size);
+    p.image(t.id(), at, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), c);
+    true
+}
+
+/// An icon at `pt` points: the Mac's own SF Symbol, or a simple line drawing in the same
+/// spirit where the symbols aren't available.
+pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, pt: f32) {
+    if paint_symbol(p, r, icon, c, pt) {
+        return;
+    }
     let s = Stroke::new(1.4_f32, c);
     let ctr = r.center();
     let line = |a: Vec2, b: Vec2| p.line_segment([ctr + a, ctr + b], s);
@@ -141,6 +197,14 @@ pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
                 p.circle_filled(ctr + Vec2::new(x, y), 2.2, c);
             }
         }
+        Icon::Close => {
+            let rad = r.width().min(r.height()) / 2.0;
+            p.circle_filled(ctr, rad, c);
+            let d = rad * 0.4;
+            let x = Stroke::new(1.4_f32, Color32::from_rgb(28, 28, 30));
+            p.line_segment([ctr + Vec2::new(-d, -d), ctr + Vec2::new(d, d)], x);
+            p.line_segment([ctr + Vec2::new(-d, d), ctr + Vec2::new(d, -d)], x);
+        }
     }
 }
 
@@ -165,7 +229,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, name: &str, help: &str, on: bool, 
     } else {
         hud_text()
     };
-    draw_icon(p, rect, icon, c);
+    draw_icon(p, rect, icon, c, 15.0);
     resp.on_hover_text(help)
 }
 
@@ -280,36 +344,7 @@ fn form_separator(ui: &mut egui::Ui) {
     ui.add_space(4.0);
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
-pub(super) enum SettingsTab {
-    #[default]
-    General,
-    Picture,
-    Advanced,
-}
-
-impl SettingsTab {
-    fn name(self) -> &'static str {
-        match self {
-            SettingsTab::General => "general",
-            SettingsTab::Picture => "picture",
-            SettingsTab::Advanced => "advanced",
-        }
-    }
-    pub(super) fn from_name(n: &str) -> Self {
-        match n {
-            "picture" => SettingsTab::Picture,
-            "advanced" => SettingsTab::Advanced,
-            _ => SettingsTab::General,
-        }
-    }
-}
-
 impl Console {
-    pub(super) fn mode_key(&self) -> String {
-        format!("{}x{}@{}", self.st.w, self.st.h, self.st.hz)
-    }
-
     /// (dot colour, short status) for the toolbar and window title.
     pub(super) fn status_line(&self) -> (Color32, String) {
         if !self.connected() {
@@ -326,105 +361,6 @@ impl Console {
             proto::NO_VIDEO_NAMES.get(self.st.no_video as usize).copied().unwrap_or("No picture")
         };
         (Color32::from_rgb(255, 159, 10), why.to_string())
-    }
-
-    /// The window title names the server's screen mode, like a document title.
-    pub(super) fn update_title(&mut self, ctx: &egui::Context) {
-        let t = if self.connected() && self.st.no_video == 0 && self.st.w > 0 {
-            format!("Crash Cart Console — {}×{}", self.st.w, self.st.h)
-        } else {
-            "Crash Cart Console".to_string()
-        };
-        if t != self.title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
-            self.title = t;
-        }
-    }
-
-    // ------------------------------------------------------------ commands
-    pub(super) fn run_action(&mut self, ctx: &egui::Context, a: Action) {
-        let on = self.connected();
-        match a {
-            Action::Settings => self.show_settings = true,
-            Action::Snapshot if on => self.snapshot(),
-            Action::TypeText if on => {
-                self.show_type = true;
-                self.type_focus = true;
-                self.kb_focus = false;
-            }
-            Action::FitWindow => self.zoom = Zoom::Fit,
-            Action::ActualSize => self.zoom = Zoom::Scale(1.0),
-            Action::ToggleKeyboard => self.show_keyboard = !self.show_keyboard,
-            Action::ToggleFullScreen => {
-                self.fullscreen = !self.fullscreen;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-            }
-            Action::CtrlAltDel if on => self.press_sequence(&[proto::LCTRL, proto::LALT, 0x4C]),
-            Action::WindowsKey if on => self.press_sequence(&[proto::LWIN]),
-            Action::CapsLock if on => self.press_sequence(&[0x39]),
-            Action::NumLock if on => self.press_sequence(&[0x53]),
-            Action::ScrollLock if on => self.press_sequence(&[0x47]),
-            Action::BootKey(i) if on => self.start_boot_key(i),
-            Action::StopBootKey => self.repeat = None,
-            Action::AutoAdjust if on => {
-                self.cmd(b'p');
-                self.message = "Adjusting the picture…".into();
-            }
-            Action::ReplugKeyboard if on => self.cmd(b'h'),
-            Action::Connect => {
-                self.auto_connect = true;
-                self.try_connect(true);
-            }
-            Action::Disconnect => {
-                self.auto_connect = false;
-                self.disconnect("Disconnected.");
-            }
-            _ => {}
-        }
-    }
-
-    /// Remember the Settings choices (and the last pane shown) for next time, whenever one
-    /// changes.
-    pub(super) fn save_prefs(&mut self) {
-        if self.screenshot.is_some() {
-            return;
-        }
-        let now = format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.repeat_key, self.repeat_every, self.mouse_hz, self.sensitivity, self.lefty, self.settings_tab.name()
-        );
-        if now == self.saved_prefs {
-            return;
-        }
-        if !self.saved_prefs.is_empty() {
-            files::save("one_tap_key", self.repeat_key);
-            files::save("one_tap_every", self.repeat_every);
-            files::save("mouse_hz", self.mouse_hz);
-            files::save("tracking_speed", self.sensitivity);
-            files::save("swap_buttons", self.lefty);
-            files::save("settings_pane", self.settings_tab.name());
-        }
-        self.saved_prefs = now;
-    }
-
-    pub(super) fn menu_state(&self) -> MenuState {
-        MenuState {
-            connected: self.connected(),
-            fit: self.zoom == Zoom::Fit,
-            keyboard: self.show_keyboard,
-            fullscreen: self.fullscreen,
-            boot_running: self.repeat.is_some(),
-            caps: self.st.leds & proto::LED_CAPS != 0,
-            num: self.st.leds & proto::LED_NUM != 0,
-            scroll: self.st.leds & proto::LED_SCROLL != 0,
-        }
-    }
-
-    fn start_boot_key(&mut self, i: usize) {
-        self.repeat_key = i.min(REPEAT_KEYS.len() - 1);
-        let (n, u) = REPEAT_KEYS[self.repeat_key];
-        let every = Duration::from_millis(REPEAT_EVERY[self.repeat_every].1);
-        self.repeat = Some((u, every, Instant::now() - every, n.to_string()));
     }
 
     // ------------------------------------------------------------ toolbar
@@ -451,7 +387,7 @@ impl Console {
         }
         let on = self.connected();
         let r = egui::Area::new(egui::Id::new("bar"))
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 12.0 - (1.0 - a) * 20.0))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, if crate::theme::reduce_motion() { 12.0 } else { 12.0 - (1.0 - a) * 20.0 }))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.set_opacity(a);
@@ -464,7 +400,13 @@ impl Console {
                         let (r, p) = ui.allocate_painter(Vec2::new(10.0, 26.0), Sense::hover());
                         p.circle_filled(r.rect.center(), 3.5, dot);
                         ui.add_space(2.0);
-                        ui.label(RichText::new(words).size(11.5).color(hud_muted()));
+                        let status = ui.label(RichText::new(words).size(11.5).color(hud_muted()));
+                        // The last message (or why the connection last dropped) stays readable
+                        // here after its notice fades.
+                        let note = if !self.connected() && !self.quiet_note.is_empty() { &self.quiet_note } else { &self.message };
+                        if !note.is_empty() {
+                            status.on_hover_text(note.as_str());
+                        }
                         ui.add_space(6.0);
                         ui.separator();
                         if let Some((_, _, _, label)) = self.repeat.clone() {
@@ -567,7 +509,7 @@ impl Console {
 
     fn boot_popup(&mut self, ui: &mut egui::Ui, button: &egui::Response) {
         self.hud_popup(ui, 1, button, 280.0, |this, ui| {
-            ui.label(RichText::new("One-Tap Key").strong().color(hud_text()));
+            ui.label(RichText::new("One-Tap Key").font(bold(13.0)).color(hud_text()));
             ui.label(RichText::new("Keeps tapping a key while the server starts, to open its setup or boot menu.").size(11.0).color(hud_muted()));
             ui.add_space(6.0);
             egui::Grid::new("one-tap-grid").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
@@ -577,6 +519,9 @@ impl Console {
                     .width(90.0)
                     .selected_text(REPEAT_KEYS[this.repeat_key].0)
                     .show_ui(ui, |ui| {
+                        // egui draws the menu's frame with the HUD's dark fill but lays out its
+                        // items with the app's own (light) theme; restyle them to match.
+                        hud_style(ui);
                         for (i, (n, _)) in REPEAT_KEYS.iter().enumerate() {
                             ui.selectable_value(&mut this.repeat_key, i, *n);
                         }
@@ -680,7 +625,7 @@ impl Console {
                 hud_style(ui);
                 hud_frame().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                     ui.set_width(width - 24.0);
-                    ui.label(RichText::new("Type Text on Server").strong().color(hud_text()));
+                    ui.label(RichText::new("Type Text on Server").font(bold(13.0)).color(hud_text()));
                     ui.label(RichText::new("Paste or write text. It's typed with a US keyboard layout. Nothing is sent until you click Type.").size(11.0).color(hud_muted()));
                     ui.add_space(2.0);
                     ui.visuals_mut().extreme_bg_color = Color32::from_black_alpha(90);
@@ -723,33 +668,31 @@ impl Console {
             return;
         }
         let screen_w = ctx.screen_rect().width();
-        let unit = ((screen_w - 80.0) / 19.0).clamp(24.0, 36.0);
+        let unit = ((screen_w - 80.0) / 19.0).clamp(24.0, 32.0);
         let gap = 4.0;
+        // A HUD panel people can drag out of the way of the picture (by its title or edges).
+        let screen = ctx.screen_rect();
         let r = egui::Area::new(egui::Id::new("vkb"))
-            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .default_pos(Pos2::new(screen.center().x, screen.max.y - 14.0))
+            .movable(true)
+            .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 hud_style(ui);
                 hud_frame().inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
                     ui.set_max_width(unit * 18.6);
-                    // Title bar of the panel: close button on the left, as on Mac panels.
+                    // Title row: the HUD close button (an x in a circle) on the leading side.
                     ui.horizontal(|ui| {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
-                        let p = ui.painter();
-                        let hov = resp.hovered();
-                        p.circle_filled(r.center(), 6.0, if hov { Color32::from_rgb(255, 95, 87) } else { Color32::from_white_alpha(60) });
-                        if hov {
-                            let d = 2.5;
-                            let s = Stroke::new(1.2_f32, Color32::from_rgb(77, 0, 0));
-                            p.line_segment([r.center() + Vec2::new(-d, -d), r.center() + Vec2::new(d, d)], s);
-                            p.line_segment([r.center() + Vec2::new(-d, d), r.center() + Vec2::new(d, -d)], s);
-                        }
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                        let c = if resp.hovered() { hud_text() } else { hud_muted() };
+                        draw_icon(ui.painter(), r.shrink(1.0), Icon::Close, c, 14.0);
                         name_for_voiceover(&resp, egui::WidgetType::Button, "Close Keyboard");
                         if resp.on_hover_text("Close the keyboard").clicked() {
                             self.show_keyboard = false;
                         }
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Keyboard").size(12.0).strong());
+                        ui.label(RichText::new("Keyboard").font(bold(12.0)));
                         ui.label(RichText::new("Modifier keys: click once for the next key, twice to hold, again to let go.").size(11.0).color(hud_muted()));
                     });
                     ui.add_space(4.0);
@@ -812,17 +755,17 @@ impl Console {
             SettingsTab::Picture => "Picture",
             SettingsTab::Advanced => "Advanced",
         };
-        let height = match self.settings_tab {
-            SettingsTab::General => 330.0,
-            SettingsTab::Picture => 380.0,
-            SettingsTab::Advanced => 560.0,
-        };
+        // The pane buttons sit in the title-bar area, as a Mac settings toolbar does, and the
+        // window takes the height of the pane shown (measured on the previous frame).
         let vb = egui::ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size([560.0, height])
+            .with_inner_size([560.0, self.settings_height])
             .with_resizable(false)
             .with_minimize_button(false)
-            .with_maximize_button(false);
+            .with_maximize_button(false)
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(true);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("settings"), vb, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 // This system can't open another window: show it inside the main one.
@@ -844,9 +787,19 @@ impl Console {
                 self.show_settings = false;
             }
             crate::theme::follow(ctx);
+            // Room for the window's title above the pane buttons.
+            let (top, bottom) = (30.0, 18.0);
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(bg()).inner_margin(egui::Margin::symmetric(20.0, 12.0)))
-                .show(ctx, |ui| self.settings_contents(ui));
+                .frame(egui::Frame::none().fill(bg()).inner_margin(egui::Margin { left: 20.0, right: 20.0, top, bottom }))
+                .show(ctx, |ui| {
+                    // Measured in a scope of its own: the panel itself always fills the window.
+                    let used = ui.scope(|ui| self.settings_contents(ui)).response.rect.height();
+                    let wanted = (used + top + bottom).ceil();
+                    if (wanted - self.settings_height).abs() > 1.0 {
+                        self.settings_height = wanted;
+                        ctx.request_repaint();
+                    }
+                });
         });
     }
 
@@ -874,7 +827,7 @@ impl Console {
                     p.rect_filled(r, Rounding::same(6.0), f);
                 }
                 let c = if on { accent() } else { muted() };
-                draw_icon(p, Rect::from_center_size(r.center() - Vec2::new(0.0, 8.0), Vec2::splat(22.0)), icon, c);
+                draw_icon(p, Rect::from_center_size(r.center() - Vec2::new(0.0, 8.0), Vec2::splat(22.0)), icon, c, 18.0);
                 p.text(r.center() + Vec2::new(0.0, 13.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), if on { accent() } else { text() });
                 if resp.clicked() {
                     self.settings_tab = tab;
@@ -882,13 +835,16 @@ impl Console {
             }
         });
         ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(10.0);
-        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| match self.settings_tab {
+        // The toolbar's hairline runs the full width of the window.
+        let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        let full = ui.ctx().screen_rect();
+        ui.painter().hline(full.x_range(), line.center().y, Stroke::new(1.0_f32, crate::theme::surface2()));
+        ui.add_space(14.0);
+        match self.settings_tab {
             SettingsTab::General => self.settings_general(ui),
             SettingsTab::Picture => self.settings_picture(ui),
             SettingsTab::Advanced => self.settings_advanced(ui),
-        });
+        }
     }
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
@@ -1022,6 +978,10 @@ impl Console {
 
     fn settings_advanced(&mut self, ui: &mut egui::Ui) {
         let on = self.connected();
+        if !on {
+            form_note(ui, "Connect the dongle to change the settings in the first two groups.");
+            ui.add_space(6.0);
+        }
         ui.add_enabled_ui(on, |ui| {
             form_row(ui, "Dongle mouse:", |ui| {
                 for (i, name, label) in [(8, "forceRel", "Force relative mouse"), (6, "macosMouse", "Mac server mouse scaling"), (5, "mouseDis", "Turn the mouse off")] {
@@ -1136,6 +1096,19 @@ impl Console {
     /// the default one in blue.
     pub(super) fn firmware_dialog(&mut self, ctx: &egui::Context) {
         let Some(fw) = self.firmware_prompt.clone() else { return };
+        let details = format!(
+            "The dongle has firmware {:08x}; this Mac has {:08x}. Keep it plugged in while it updates (about 20 seconds).",
+            self.st.main_stamp.unwrap_or(0),
+            proto::firmware_stamp(&fw).unwrap_or(0)
+        );
+        if native::HAS_ALERTS {
+            // A standard Mac alert, with the app's icon and Update as the default button.
+            self.firmware_prompt = None;
+            if native::alert("Update the dongle's firmware?", &details, &["Update", "Not Now"]) == Some(0) {
+                self.install_firmware(&fw);
+            }
+            return;
+        }
         egui::Area::new(egui::Id::new("dim")).fixed_pos(Pos2::ZERO).order(egui::Order::Middle).show(ctx, |ui| {
             ui.painter().rect_filled(ctx.screen_rect(), Rounding::ZERO, Color32::from_black_alpha(80));
         });
@@ -1150,30 +1123,30 @@ impl Console {
                 ui.vertical_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
                     ui.painter().rect_filled(r.shrink(2.0), Rounding::same(12.0), Color32::from_rgb(255, 138, 0));
-                    draw_icon(ui.painter(), r.shrink(12.0), Icon::Display, Color32::WHITE);
+                    draw_icon(ui.painter(), r.shrink(12.0), Icon::Display, Color32::WHITE, 26.0);
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Update the dongle's firmware?").strong());
+                    ui.label(RichText::new("Update the dongle's firmware?").font(bold(13.0)));
                     ui.add_space(2.0);
-                    ui.label(RichText::new(format!(
-                        "The dongle has firmware {:08x}; this Mac has {:08x}. Keep it plugged in while it updates (about 20 seconds).",
-                        self.st.main_stamp.unwrap_or(0),
-                        proto::firmware_stamp(&fw).unwrap_or(0)
-                    )).size(11.0));
+                    ui.label(RichText::new(&details).size(11.0));
                     ui.add_space(12.0);
                     ui.columns(2, |cols| {
                         if cols[0].add_sized([118.0, 24.0], push_button("Not Now")).clicked() {
                             self.firmware_prompt = None;
                         }
                         if cols[1].add_sized([118.0, 24.0], default_button("Update")).clicked() {
-                            for m in proto::firmware_messages(&fw) {
-                                self.send(m);
-                            }
-                            self.installing_until = Some(Instant::now() + Duration::from_secs(16));
+                            self.install_firmware(&fw);
                             self.firmware_prompt = None;
                         }
                     });
                 });
             });
+    }
+
+    fn install_firmware(&mut self, fw: &[u8]) {
+        for m in proto::firmware_messages(fw) {
+            self.send(m);
+        }
+        self.installing_until = Some(Instant::now() + Duration::from_secs(16));
     }
 
     // ------------------------------------------------------------ empty state
@@ -1182,7 +1155,7 @@ impl Console {
     pub(super) fn idle_view(&mut self, ctx: &egui::Context, p: &egui::Painter, r: Rect) {
         p.rect_filled(r, Rounding::ZERO, bg());
         let c = r.center() - Vec2::new(0.0, 30.0);
-        draw_icon(p, Rect::from_center_size(c - Vec2::new(0.0, 40.0), Vec2::new(84.0, 64.0)), Icon::Display, tertiary());
+        draw_icon(p, Rect::from_center_size(c - Vec2::new(0.0, 40.0), Vec2::new(84.0, 64.0)), Icon::Display, tertiary(), 56.0);
         let connected = self.connected();
         let (title, sub) = if connected {
             ("Starting the Picture…", "Waiting for the server's screen.")
@@ -1191,7 +1164,7 @@ impl Console {
         } else {
             ("Not Connected", "Plug the dongle into the server and this Mac, then click Connect.")
         };
-        p.text(c + Vec2::new(0.0, 16.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(17.0), text());
+        p.text(c + Vec2::new(0.0, 16.0), egui::Align2::CENTER_CENTER, title, bold(17.0), text());
         p.text(c + Vec2::new(0.0, 40.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(13.0), muted());
         egui::Area::new(egui::Id::new("idle-action"))
             .fixed_pos(c + Vec2::new(-60.0, 60.0))
