@@ -141,13 +141,17 @@ impl Sink {
 /// Whether a camera is this Openterface's video chip. A Mac names a USB camera's model like
 /// "UVC Camera VendorID_13407 ProductID_8498"; Windows puts "vid_345f&pid_2132" in its device
 /// path. Either is passed as `id_text`.
+/// A product of 0 means any product from that maker (the video id wasn't known).
 pub fn is_device(id_text: &str, name: &str, id: (u16, u16)) -> bool {
     let t = id_text.to_ascii_lowercase();
-    let mac = t.contains(&format!("vendorid_{}", id.0)) && t.contains(&format!("productid_{}", id.1));
-    let win = t.contains(&format!("vid_{:04x}", id.0)) && t.contains(&format!("pid_{:04x}", id.1));
+    let any = id.1 == 0;
+    let mac = t.contains(&format!("vendorid_{} ", id.0)) || t.ends_with(&format!("vendorid_{}", id.0));
+    let mac = mac && (any || t.contains(&format!("productid_{}", id.1)));
+    let win = t.contains(&format!("vid_{:04x}", id.0)) && (any || t.contains(&format!("pid_{:04x}", id.1)));
     // Older systems may not say: go by the name the chip gives.
     let n = name.to_ascii_lowercase();
-    let named = t.is_empty() && (n.contains("openterface") || n.contains("ms2130") || n.contains("ms2109"));
+    let named = t.is_empty()
+        && ["openterface", "ms2130", "ms2109", "macrosilicon"].iter().any(|k| n.contains(k));
     mac || win || named
 }
 
@@ -188,6 +192,10 @@ mod tests {
         assert!(is_device(r"\\?\usb#vid_345f&pid_2132&mi_00#7&1234#{e5323777}", "KVM-GO", id));
         assert!(!is_device("UVC Camera VendorID_1452 ProductID_34068", "FaceTime HD Camera", id));
         assert!(!is_device(r"\\?\usb#vid_046d&pid_085b", "Logitech", id));
+        let any = (0x345F, 0);
+        assert!(is_device("UVC Camera VendorID_13407 ProductID_8457", "USB2.0 HUB", any));
+        assert!(is_device(r"\\?\usb#vid_345f&pid_2109&mi_00", "USB Video", any));
+        assert!(!is_device("UVC Camera VendorID_1452 ProductID_34068", "FaceTime HD Camera", any));
     }
 
     #[test]

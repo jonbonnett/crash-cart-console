@@ -63,7 +63,7 @@ cart needed.
 
 The [Openterface KVM-Go](https://github.com/TechxArtisanStudio) is a different kind of
 adapter: HDMI (or DP or VGA, by model) in, and two standard USB devices out, a video capture
-chip (`345f:2132`) that your computer sees as a camera and a keyboard-and-mouse chip
+chip (`345f:2132`, or `345f:2109` on some models) that your computer sees as a camera and a keyboard-and-mouse chip
 (`1a86:fe0c`) that it sees as a serial port. Crash Cart Console finds it on its own; nothing
 needs installing.
 

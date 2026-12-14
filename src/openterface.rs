@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 /// Openterface video chips: (vendor, product, model).
 pub const VIDEO_CHIPS: &[(u16, u16, &str)] = &[
     (0x345F, 0x2132, "KVM-Go"),   // MS2130S
+    (0x345F, 0x2109, "KVM-Go"),   // MS2109S (KVM-Go VGA; it names itself "USB2.0 HUB")
     (0x345F, 0x2130, "Mini-KVM"), // MS2130
     (0x534D, 0x2109, "Mini-KVM"), // MS2109
 ];
@@ -53,15 +54,27 @@ pub struct Found {
 /// only counts when an Openterface video chip is plugged in too.
 pub fn is_part(vendor: u16, product: u16, all: &[(u16, u16)]) -> bool {
     let video = |v: u16, p: u16| VIDEO_CHIPS.iter().any(|c| (c.0, c.1) == (v, p));
-    video(vendor, product) || (HID_CHIPS.contains(&(vendor, product)) && all.iter().any(|&(v, p)| video(v, p)))
+    video(vendor, product)
+        || (vendor, product) == KVM_GO_HID
+        || (HID_CHIPS.contains(&(vendor, product)) && all.iter().any(|&(v, p)| video(v, p)))
 }
+
+/// The KVM-Go's own keyboard-and-mouse chip: only Openterface uses this id.
+const KVM_GO_HID: (u16, u16) = (0x1A86, 0xFE0C);
 
 /// Finds an Openterface among the USB devices the computer sees.
 pub fn find(all: &[(u16, u16)]) -> Option<Found> {
-    let (v, p, model) = VIDEO_CHIPS.iter().find(|c| all.contains(&(c.0, c.1)))?;
     // The KVM-Go's own chip first; a CH340 only stands in for the Mini-KVM's.
     let hid = HID_CHIPS.iter().find(|h| all.contains(h)).copied();
-    Some(Found { model, video: (*v, *p), hid })
+    if let Some((v, p, model)) = VIDEO_CHIPS.iter().find(|c| all.contains(&(c.0, c.1))) {
+        return Some(Found { model, video: (*v, *p), hid });
+    }
+    // A KVM-Go whose video chip has an id we don't know yet: its keyboard chip is enough to
+    // know it's there, and its camera is found by its maker (product 0 = any).
+    if hid == Some(KVM_GO_HID) {
+        return Some(Found { model: "KVM-Go", video: (0x345F, 0), hid });
+    }
+    None
 }
 
 // ---------------------------------------------------------------- CH9329 serial protocol
@@ -572,6 +585,12 @@ mod tests {
         assert_eq!(f.model, "KVM-Go");
         assert_eq!(f.hid, Some((0x1A86, 0xFE0C)));
         assert!(is_part(0x1A86, 0xFE0C, &ids));
+        // Jon's KVM-Go: video 345f:2109.
+        let f = find(&[(0x1A86, 0xFE0C), (0x345F, 0x2109)]).unwrap();
+        assert_eq!((f.model, f.video), ("KVM-Go", (0x345F, 0x2109)));
+        // An unknown video id: found by the keyboard chip, camera matched by maker.
+        let f = find(&[(0x1A86, 0xFE0C)]).unwrap();
+        assert_eq!(f.video, (0x345F, 0));
         let lone = [(0x1A86, 0x7523)];
         assert!(find(&lone).is_none());
         assert!(!is_part(0x1A86, 0x7523, &lone));
