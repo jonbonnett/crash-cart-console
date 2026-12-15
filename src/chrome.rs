@@ -26,6 +26,7 @@ pub(super) enum Icon {
     Picture,
     Advanced,
     Close,
+    Drive,
 }
 
 impl Icon {
@@ -46,6 +47,7 @@ impl Icon {
             Icon::Picture => &["photo"],
             Icon::Advanced => &["slider.horizontal.3"],
             Icon::Close => &["xmark.circle.fill"],
+            Icon::Drive => &["externaldrive"],
         }
     }
 }
@@ -220,6 +222,13 @@ pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, pt: 
             p.line_segment([ctr + Vec2::new(-d, -d), ctr + Vec2::new(d, d)], x);
             p.line_segment([ctr + Vec2::new(-d, d), ctr + Vec2::new(d, -d)], x);
         }
+        Icon::Drive => {
+            // A drive box with its light (like SF Symbols' externaldrive).
+            let b = Rect::from_center_size(ctr + Vec2::new(0.0, 1.0), Vec2::new(17.0, 9.0));
+            p.rect_stroke(b, Rounding::same(2.5), s);
+            line(Vec2::new(-8.5, -0.5), Vec2::new(8.5, -0.5));
+            p.circle_filled(ctr + Vec2::new(5.0, 3.0), 1.1, c);
+        }
     }
 }
 
@@ -262,12 +271,13 @@ fn text_button(ui: &mut egui::Ui, label: &str, help: &str, enabled: bool) -> egu
 
 /// A macOS segmented control. `dark` picks the dark look (dark mode, or a HUD panel).
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], dark: bool) -> bool {
-    segmented_with_help(ui, value, options, &[], dark)
+    segmented_named(ui, value, options, &[], "", dark)
 }
 
-/// A segmented control with a hover tooltip on each segment (`helps` lines up with `options`),
-/// as the Mac guidelines ask for in toolbars.
-fn segmented_with_help<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], helps: &[&str], dark: bool) -> bool {
+/// A segmented control with a hover tooltip on each segment (`helps` lines up with
+/// `options`), as the Mac guidelines ask for in toolbars. VoiceOver reads each segment as
+/// `group` then its label, for a control that has an icon, not words, beside it.
+fn segmented_named<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], helps: &[&str], group: &str, dark: bool) -> bool {
     let mut changed = false;
     let track = if dark { Color32::from_rgb(44, 44, 46) } else { Color32::from_rgb(222, 222, 222) };
     let sel = if dark { Color32::from_rgb(92, 92, 95) } else { Color32::WHITE };
@@ -286,7 +296,8 @@ fn segmented_with_help<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, op
                 if let Some(h) = helps.get(i) {
                     resp = resp.on_hover_text(*h);
                 }
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
+                let spoken = if group.is_empty() { label.to_string() } else { format!("{group}: {label}") };
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, &spoken));
                 if resp.clicked() && !on {
                     *value = *v;
                     changed = true;
@@ -523,15 +534,17 @@ impl Console {
     /// The KVM-Go USB drive switch in the toolbar: which side its microSD card shows up on.
     fn drive_switch(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.label(RichText::new("USB Drive").size(11.5).color(hud_muted()))
-            .on_hover_text("The KVM-Go's microSD card shows up as a USB drive on one side at a time.");
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(22.0, 26.0), Sense::hover());
+        name_for_voiceover(&resp, egui::WidgetType::Label, "USB Drive");
+        draw_icon(ui.painter(), r, Icon::Drive, hud_muted(), 15.0);
+        resp.on_hover_text("USB Drive: the KVM-Go's microSD card shows up as a USB drive on one side at a time.");
         ui.add_space(4.0);
         let mut on_server = self.st.drive_on_server.unwrap_or(false);
         let helps = [
             "Use the USB drive on this Mac. Eject it on the server first, so no files are lost.",
             "Move the USB drive to the server. Eject it on this Mac first, or files may be lost.",
         ];
-        if segmented_with_help(ui, &mut on_server, &[(false, "This Mac"), (true, "Server")], &helps, true) {
+        if segmented_named(ui, &mut on_server, &[(false, "This Mac"), (true, "Server")], &helps, "USB Drive", true) {
             self.set_drive(on_server);
         }
         ui.add_space(2.0);
