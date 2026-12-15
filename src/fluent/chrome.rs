@@ -56,6 +56,7 @@ enum Glyph {
     Camera,
     Plug,
     Sync,
+    UsbStick,
 }
 
 impl Glyph {
@@ -87,6 +88,7 @@ impl Glyph {
             Glyph::Camera => (0xF254, 0xF254),
             Glyph::Plug => (0xF609, 0xF613),
             Glyph::Sync => (0xF190, 0xF190),
+            Glyph::UsbStick => (0xF83F, 0xF857),
         };
         char::from_u32(if filled { fill } else { regular }).unwrap_or(' ')
     }
@@ -187,7 +189,8 @@ fn toggle_pair<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &
         let id = ui.id().with(("toggle-pair", i, *label));
         let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
         let on = *value == *v;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, on, *label));
+        let spoken = format!("USB drive: {label}");
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, on, &spoken));
         let rounding = if i == 0 { Rounding { nw: r, sw: r, ne: 0.0, se: 0.0 } } else { Rounding { nw: 0.0, sw: 0.0, ne: r, se: r } };
         let pressed = resp.is_pointer_button_down_on();
         let fill = match (on, enabled && resp.hovered(), pressed) {
@@ -597,8 +600,10 @@ impl Console {
                         bar_separator(ui);
                         if self.has_drive() {
                             ui.add_space(4.0);
-                            ui.label(RichText::new("USB drive").font(caption()).color(muted()))
-                                .on_hover_text("The KVM-Go's microSD card shows up as a USB drive on one side at a time.");
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(24.0, 36.0), Sense::hover());
+                            name_it(&resp, egui::WidgetType::Label, "USB drive");
+                            glyph(ui.painter(), r.center(), Glyph::UsbStick, 20.0, if on { muted() } else { text_off() }, false);
+                            resp.on_hover_text("USB drive: the KVM-Go's microSD card shows up as a USB drive on one side at a time.");
                             ui.add_space(6.0);
                             let mut on_server = self.st.drive_on_server.unwrap_or(false);
                             let tips = [
