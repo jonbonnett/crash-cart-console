@@ -18,6 +18,13 @@ cart needed.
 - **One-Tap Key.** Keeps tapping F1, F2, F11, F12, Del and other keys while the server
   starts, to reach its setup or boot menu.
 - **Type Text on Server.** Paste a password or command, and the app types it.
+- **Copy Text from Screen.** Drag across part of the server's screen (or click to take all of
+  it), and the text there is read and copied to the clipboard: error codes, IP addresses,
+  serial numbers, a kernel panic. Check or correct it, then paste it anywhere, or type it back
+  on the server. It uses the computer's own text recognition (Apple's Vision framework on a
+  Mac, Windows OCR on Windows), so it works offline with nothing to install. On Windows it
+  needs a language with "Optical character recognition" (most Windows installs have one).
+  ([screenshot](docs/screenshots/text-from-screen.png))
 - **On-screen keyboard** with the usual shortcuts (Ctrl-Alt-Del, Win+R, Alt-Tab and more).
 - **Picture controls.** Sharpness, auto-adjust, position (remembered for each screen size),
   noise filter, and sharp 1:1 pixels at 100%.

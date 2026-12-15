@@ -33,6 +33,7 @@ use egui::{Align, Align2, FontId, Layout, Response, Ui};
 enum Glyph {
     Keyboard,
     TextField,
+    ScanText,
     Tap,
     Fit,
     ActualSize,
@@ -63,6 +64,7 @@ impl Glyph {
         let (regular, fill) = match self {
             Glyph::Keyboard => (0xF4B8, 0xF4C2),
             Glyph::TextField => (0xF7DF, 0xF7F7),
+            Glyph::ScanText => (0xEA65, 0xEA6D),
             Glyph::Tap => (0xEC8D, 0xEC8B),
             Glyph::Fit => (0xF689, 0xF693),
             Glyph::ActualSize => (0xF70A, 0xF713),
@@ -448,7 +450,7 @@ impl Console {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
             self.run_action(ctx, Action::ToggleFullScreen);
         }
-        let nothing_open = self.popup == 0 && !self.show_type && !ctx.memory(|m| m.any_popup_open());
+        let nothing_open = self.popup == 0 && !self.show_type && self.grab.text.is_none() && !ctx.memory(|m| m.any_popup_open());
         if self.fullscreen && nothing_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.run_action(ctx, Action::ToggleFullScreen);
         }
@@ -462,9 +464,12 @@ impl Console {
         self.shortcuts(ctx);
         let live = self.connected() && self.st.no_video == 0;
         let pointer = ctx.input(|i| i.pointer.latest_pos());
-        let near_top = !self.locked && pointer.is_some_and(|p| p.y < 72.0);
-        let over_bar = self.bar_rect.is_some_and(|r| pointer.is_some_and(|p| r.expand(12.0).contains(p)));
-        let want = !live || near_top || over_bar || self.popup != 0 || ctx.memory(|m| m.any_popup_open()) || self.show_type || self.repeat.is_some();
+        // While choosing an area for Copy text from screen, the bar keeps out of the way.
+        let picking = self.grab.picking;
+        let near_top = !self.locked && !picking && pointer.is_some_and(|p| p.y < 72.0);
+        let over_bar = !picking && self.bar_rect.is_some_and(|r| pointer.is_some_and(|p| r.expand(12.0).contains(p)));
+        let want = !live || near_top || over_bar || self.popup != 0 || ctx.memory(|m| m.any_popup_open()) || self.show_type || self.repeat.is_some()
+            || (self.grab.busy() && !picking);
         if want {
             self.bar_until = Instant::now() + Duration::from_millis(1200);
         }
@@ -525,6 +530,15 @@ impl Console {
                             } else {
                                 self.popup = 0;
                                 self.run_action(ctx, Action::TypeText);
+                            }
+                        }
+                        let grab = bar_button_open(ui, Glyph::ScanText, "Copy text from screen", "Copy text from the screen: drag across text to read it and copy it", false, self.grab.busy(), on && live);
+                        self.grab_button = Some(grab.rect);
+                        if grab.clicked() {
+                            if self.grab.picking {
+                                self.cancel_text_grab();
+                            } else {
+                                self.run_action(ctx, Action::CopyText);
                             }
                         }
                         let tip = format!("One-tap key: keep tapping {} while the server starts, to open its setup or boot menu", REPEAT_KEYS[self.repeat_key].0);
@@ -752,6 +766,51 @@ impl Console {
                 });
             });
         self.type_rect = Some(r.response.rect);
+    }
+
+    /// A flyout under the Copy text from screen button with the text that was read (and
+    /// copied). It can be corrected here, copied again or typed on the server.
+    pub(super) fn text_grab_panel(&mut self, ctx: &egui::Context) {
+        self.grab_rect = None;
+        if self.grab.text.is_none() {
+            return;
+        }
+        let Some(button) = self.grab_button.filter(|_| self.bar_rect.is_some()) else { return };
+        let width = 540.0;
+        let x = (button.center().x - width / 2.0).max(8.0);
+        let r = egui::Area::new(egui::Id::new("text-grab-panel"))
+            .fixed_pos(Pos2::new(x, button.max.y + 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                flyout_frame().inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                    ui.set_width(width - 32.0);
+                    ui.label(RichText::new("Text from screen").font(body_strong()));
+                    ui.add(egui::Label::new(RichText::new("Copied to the clipboard. Check it, and correct anything that was misread.").font(caption()).color(muted())).wrap());
+                    ui.add_space(4.0);
+                    ui.visuals_mut().selection.stroke = Stroke::new(1.0_f32, accent());
+                    let Some(text) = self.grab.text.as_mut() else { return };
+                    let edit = textgrab::text_box(ui, text, 4, CONTROL_RADIUS, Vec2::new(10.0, 6.0));
+                    if self.grab.focus {
+                        edit.request_focus();
+                        self.grab.focus = false;
+                    }
+                    ui.add_space(4.0);
+                    // Windows puts the primary button first.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let typ = push_button("Type on server").min_size(Vec2::new(96.0, 32.0));
+                        if ui.add_enabled(self.connected(), typ).on_hover_text("Type this text on the server, after a check").clicked() {
+                            self.type_grabbed();
+                        }
+                        if ui.add(push_button("Copy").min_size(Vec2::new(96.0, 32.0))).on_hover_text("Copy the text as it is now").clicked() {
+                            self.copy_grabbed(ui.ctx());
+                        }
+                        if ui.add(default_button("Done")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.grab.text = None;
+                        }
+                    });
+                });
+            });
+        self.grab_rect = Some(r.response.rect);
     }
 
     // ------------------------------------------------------------ on-screen keyboard

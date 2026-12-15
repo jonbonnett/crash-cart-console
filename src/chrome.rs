@@ -14,6 +14,7 @@ use crate::theme::{
 pub(super) enum Icon {
     Keyboard,
     Text,
+    TextGrab,
     Tap,
     Fit,
     ActualSize,
@@ -33,6 +34,7 @@ impl Icon {
         match self {
             Icon::Keyboard => &["keyboard"],
             Icon::Text => &["character.cursor.ibeam", "textformat"],
+            Icon::TextGrab => &["text.viewfinder", "viewfinder"],
             Icon::Tap => &["hand.tap", "hand.point.up.left"],
             Icon::Fit => &["rectangle.arrowtriangle.2.inward", "arrow.down.right.and.arrow.up.left"],
             Icon::ActualSize => &["1.magnifyingglass"],
@@ -109,6 +111,18 @@ pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, pt: 
         Icon::Text => {
             p.text(ctr + Vec2::new(-1.0, 0.0), egui::Align2::CENTER_CENTER, "Aa", egui::FontId::proportional(13.0), c);
             line(Vec2::new(8.0, -6.0), Vec2::new(8.0, 6.0));
+        }
+        Icon::TextGrab => {
+            // Viewfinder corners around lines of text (like SF Symbols' text.viewfinder).
+            let (a, b) = (8.0, 3.5);
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let c = Vec2::new(sx * a, sy * a);
+                line(c, c - Vec2::new(sx * b, 0.0));
+                line(c, c - Vec2::new(0.0, sy * b));
+            }
+            line(Vec2::new(-4.0, -2.5), Vec2::new(4.0, -2.5));
+            line(Vec2::new(-4.0, 0.5), Vec2::new(4.0, 0.5));
+            line(Vec2::new(-4.0, 3.5), Vec2::new(1.0, 3.5));
         }
         Icon::Tap => {
             // A hand with the index finger raised, tapping (like SF Symbols' hand.tap).
@@ -377,9 +391,12 @@ impl Console {
     pub(super) fn toolbar(&mut self, ctx: &egui::Context) {
         let live = self.connected() && self.st.no_video == 0;
         let pointer = ctx.input(|i| i.pointer.latest_pos());
-        let near_top = !self.locked && pointer.is_some_and(|p| p.y < 72.0);
-        let over_bar = self.bar_rect.is_some_and(|r| pointer.is_some_and(|p| r.expand(12.0).contains(p)));
-        let want = !live || near_top || over_bar || self.popup != 0 || ctx.memory(|m| m.any_popup_open()) || self.show_type || self.repeat.is_some();
+        // While choosing an area for Text from Screen, the toolbar keeps out of the way.
+        let picking = self.grab.picking;
+        let near_top = !self.locked && !picking && pointer.is_some_and(|p| p.y < 72.0);
+        let over_bar = !picking && self.bar_rect.is_some_and(|r| pointer.is_some_and(|p| r.expand(12.0).contains(p)));
+        let want = !live || near_top || over_bar || self.popup != 0 || ctx.memory(|m| m.any_popup_open()) || self.show_type || self.repeat.is_some()
+            || (self.grab.busy() && !picking);
         if want {
             self.bar_until = Instant::now() + Duration::from_millis(1200);
         }
@@ -443,6 +460,15 @@ impl Console {
                             } else {
                                 self.popup = 0;
                                 self.run_action(ctx, Action::TypeText);
+                            }
+                        }
+                        let grab = icon_button(ui, Icon::TextGrab, "Copy Text from Screen", "Copy text from the screen: drag across text to read it and copy it", self.grab.busy(), on && live);
+                        self.grab_button = Some(grab.rect);
+                        if grab.clicked() {
+                            if self.grab.picking {
+                                self.cancel_text_grab();
+                            } else {
+                                self.run_action(ctx, Action::CopyText);
                             }
                         }
                         let help = format!(
@@ -689,6 +715,56 @@ impl Console {
             });
         popover_arrow(ctx, r.response.layer_id, r.response.rect, button);
         self.type_rect = Some(r.response.rect);
+    }
+
+    /// A HUD panel under the Copy Text from Screen button with the text that was read (and
+    /// copied). It can be corrected here, copied again or typed on the server.
+    pub(super) fn text_grab_panel(&mut self, ctx: &egui::Context) {
+        self.grab_rect = None;
+        if self.grab.text.is_none() {
+            return;
+        }
+        let Some(button) = self.grab_button.filter(|_| self.bar_rect.is_some()) else { return };
+        let width = 520.0;
+        let x = (button.center().x - width / 2.0).max(8.0);
+        let r = egui::Area::new(egui::Id::new("text-grab-panel"))
+            .fixed_pos(Pos2::new(x, button.max.y + 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                hud_style(ui);
+                hud_frame().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                    ui.set_width(width - 24.0);
+                    ui.label(RichText::new("Text from Screen").font(bold(13.0)).color(hud_text()));
+                    ui.label(RichText::new("Copied to the clipboard. Check it, and correct anything that was misread.").size(11.0).color(hud_muted()));
+                    ui.add_space(2.0);
+                    ui.visuals_mut().extreme_bg_color = Color32::from_black_alpha(90);
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(30));
+                    let Some(text) = self.grab.text.as_mut() else { return };
+                    let edit = textgrab::text_box(ui, text, 3, 6.0, Vec2::new(6.0, 4.0));
+                    if self.grab.focus {
+                        edit.request_focus();
+                        self.grab.focus = false;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let typ = egui::Button::new("Type on Server…").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(0.0, 22.0));
+                        if ui.add_enabled(self.connected(), typ).on_hover_text("Type this text on the server, after a check").clicked() {
+                            self.type_grabbed();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(default_button("Done")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.grab.text = None;
+                            }
+                            let copy = egui::Button::new("Copy").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(72.0, 22.0));
+                            if ui.add(copy).on_hover_text("Copy the text as it is now").clicked() {
+                                self.copy_grabbed(ui.ctx());
+                            }
+                        });
+                    });
+                });
+            });
+        popover_arrow(ctx, r.response.layer_id, r.response.rect, button);
+        self.grab_rect = Some(r.response.rect);
     }
 
     // ------------------------------------------------------------ keyboard viewer

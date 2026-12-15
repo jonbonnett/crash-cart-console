@@ -19,6 +19,7 @@ mod console;
 mod files;
 mod macmenu;
 mod native;
+mod ocr;
 mod openterface;
 mod platform;
 mod proto;

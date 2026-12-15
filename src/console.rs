@@ -9,6 +9,8 @@
 mod chrome;
 #[path = "commands.rs"]
 mod commands;
+#[path = "textgrab.rs"]
+mod textgrab;
 
 use crate::proto::{self, Status, TileDecoder, FB_H, FB_W};
 use crate::files;
@@ -167,6 +169,10 @@ pub struct Console {
     settings_height: f32,
     /// The Settings choices as last written to the preferences file.
     saved_prefs: String,
+    /// Text from Screen: choosing an area, reading it, and the text read.
+    grab: textgrab::TextGrab,
+    grab_button: Option<Rect>,
+    grab_rect: Option<Rect>,
 }
 
 const REPEAT_KEYS: [(&str, u8); 10] = [("F1", 0x3A), ("F2", 0x3B), ("F8", 0x41), ("F10", 0x43), ("F11", 0x44),
@@ -255,6 +261,9 @@ impl Console {
             type_button: None,
             settings_height: 330.0,
             saved_prefs: String::new(),
+            grab: Default::default(),
+            grab_button: None,
+            grab_rect: None,
         }
     }
 
@@ -964,7 +973,7 @@ impl Console {
             (i.pointer.latest_pos(), b, raw, wheel)
         });
         let on_bar = ctx.memory(|m| m.any_popup_open()) || self.popup != 0
-            || pointer.is_some_and(|p| [self.bar_rect, self.vkb_rect, self.type_rect, if self.popup != 0 { self.popup_rect } else { None }].iter().flatten().any(|r| r.contains(p)));
+            || pointer.is_some_and(|p| [self.bar_rect, self.vkb_rect, self.type_rect, self.grab_rect, if self.popup != 0 { self.popup_rect } else { None }].iter().flatten().any(|r| r.contains(p)));
         let over = (pointer.is_some_and(|p| img.contains(p)) && !on_bar) || self.locked;
         let mut b = if over || resp.dragged() { down } else { 0 };
         if self.lefty {
@@ -1137,15 +1146,22 @@ impl Console {
                 self.idle_view(ctx, p, avail);
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
+            // Text from Screen: choosing an area takes the pointer instead of the server.
+            let grabbing = self.grab.picking;
+            if live && (grabbing || self.grab.reading()) {
+                self.text_grab_pick(ctx, p, &resp, img);
+            } else if grabbing {
+                self.cancel_text_grab();
+            }
             if self.connected() {
                 let hovering = resp.hovered() && ctx.input(|i| i.pointer.latest_pos()).is_some_and(|q| img.contains(q));
-                if hovering && !self.rel_mode {
+                if hovering && !self.rel_mode && !grabbing {
                     ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
                 if resp.clicked_elsewhere() && !self.locked {
                     self.kb_focus = false;
                 }
-                if live {
+                if live && !grabbing {
                     self.mouse(ctx, &resp, img);
                 }
             }
@@ -1274,10 +1290,13 @@ impl eframe::App for Console {
         }
         self.save_prefs();
         self.update_title(ctx);
+        self.poll_text_grab(ctx);
+        self.text_grab_keys(ctx);
         self.toolbar(ctx);
         self.keyboard_panel(ctx);
         self.screen(ctx);
         self.firmware_dialog(ctx);
+        self.text_grab_panel(ctx);
         self.settings_window(ctx);
     }
 

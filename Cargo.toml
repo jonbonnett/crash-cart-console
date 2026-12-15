@@ -37,6 +37,8 @@ objc2-core-media = { version = "0.3", default-features = false, features = ["std
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVBase"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 block2 = "0.6"
+# Text from Screen: Apple's on-device text recognition (src/ocr.rs).
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNRequest", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
 # The keyboard hook, the accent colour and the Pictures folder.
@@ -55,8 +57,10 @@ windows-sys = { version = "0.59", features = [
 ] }
 # The standard folder picker.
 rfd = { version = "0.15", default-features = false }
-# Openterface KVM-Go / Mini-KVM: their picture comes in like a webcam's (src/capture/windows.rs).
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+# Openterface KVM-Go / Mini-KVM: their picture comes in like a webcam's (src/capture/windows.rs),
+# and Windows' own text recognition for Text from Screen (src/ocr.rs).
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com",
+    "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams"] }
 
 [build-dependencies]
 # Puts the icon, version details and manifest into the Windows .exe.
