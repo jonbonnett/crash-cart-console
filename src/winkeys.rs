@@ -3,44 +3,84 @@
 //! itself. This is what Remote Desktop does when it's set to send Windows key combinations to
 //! the remote PC. (Ctrl+Alt+Del always stays with Windows; the toolbar has a button for it.)
 //!
-//! A low-level keyboard hook sees each key before Windows does. It runs on a thread of its own,
-//! hands the keys over as USB key codes, and wakes the window.
+//! A low-level keyboard hook sees each key before Windows does. It runs on a thread of its own
+//! and hands the keys over as USB key codes.
+//!
+//! Windows takes the hook away, without saying so, when it is slow to answer (longer than
+//! LowLevelHooksTimeout, a fraction of a second). Then the keys stop coming. So the hook does as
+//! little as it can: it never waits on a lock or on the window. A second thread passes the keys
+//! on and wakes the window. And the window puts the hook back (`rearm`) each time the server
+//! takes the keyboard, and whenever a key reaches the window that the hook should have caught.
 
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, SetWindowsHookExW, HC_ACTION,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 /// True while keys should go to the server.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True once the hook is in place.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Keys caught since the window last took them: (USB key code, pressed).
+/// The hook's thread, to ask it to put the hook back.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// From the hook to the thread that passes keys on: (USB key code, pressed). Sending never waits.
+static TX: OnceLock<Sender<(u8, bool)>> = OnceLock::new();
+/// Keys caught since the window last took them.
 static KEYS: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+/// The message that asks the hook's thread to put a fresh hook in place.
+const REARM: u32 = WM_APP + 1;
 
 /// Put the hook in place (once). Keys only go to the server after `set_active(true)`.
 pub fn start(ctx: &egui::Context) {
     if CTX.set(ctx.clone()).is_err() {
         return;
     }
+    let (tx, rx) = channel::<(u8, bool)>();
+    let _ = TX.set(tx);
+    // Waiting on the lock and waking the window happen here, never in the hook.
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("keyboard keys".into())
+        .spawn(move || {
+            while let Ok(k) = rx.recv() {
+                KEYS.lock().unwrap().push(k);
+                while let Ok(k) = rx.try_recv() {
+                    KEYS.lock().unwrap().push(k);
+                }
+                ctx.request_repaint();
+            }
+        })
+        .ok();
     std::thread::Builder::new()
         .name("keyboard hook".into())
         .spawn(|| unsafe {
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), std::ptr::null_mut(), 0);
-            if hook.is_null() {
+            // Make this thread's message queue now, so a REARM sent early isn't lost.
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+            let mut h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), std::ptr::null_mut(), 0);
+            if h.is_null() {
                 return;
             }
             RUNNING.store(true, Ordering::SeqCst);
             // The hook is called from this thread's message loop.
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == REARM {
+                    UnhookWindowsHookEx(h);
+                    h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), std::ptr::null_mut(), 0);
+                    RUNNING.store(!h.is_null(), Ordering::SeqCst);
+                }
+            }
             RUNNING.store(false, Ordering::SeqCst);
         })
         .ok();
@@ -49,6 +89,14 @@ pub fn start(ctx: &egui::Context) {
 /// Whether the hook is in place (if not, the app falls back to the window's own key events).
 pub fn running() -> bool {
     RUNNING.load(Ordering::SeqCst)
+}
+
+/// Put a fresh hook in place, in case Windows quietly took the old one away.
+pub fn rearm() {
+    let t = HOOK_THREAD.load(Ordering::SeqCst);
+    if t != 0 {
+        unsafe { PostThreadMessageW(t, REARM, 0, 0) };
+    }
 }
 
 /// Send keys to the server (true) or leave them with Windows (false).
@@ -80,9 +128,8 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             match usage_for(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED != 0) {
                 Some(Some(u)) => {
-                    KEYS.lock().unwrap().push((u, down));
-                    if let Some(ctx) = CTX.get() {
-                        ctx.request_repaint();
+                    if let Some(tx) = TX.get() {
+                        let _ = tx.send((u, down));
                     }
                     return 1;
                 }
