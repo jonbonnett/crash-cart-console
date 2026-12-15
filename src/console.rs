@@ -110,6 +110,9 @@ pub struct Console {
     mode_fix_gave_up: BTreeSet<String>,
     // keyboard
     kb_focus: bool,
+    /// Windows: whether the keyboard hook was sending keys to the server last frame.
+    #[cfg(windows)]
+    hooked: bool,
     held: BTreeSet<u8>,
     prev_mods: [bool; 4],
     vmods: BTreeMap<u8, ModState>,
@@ -210,6 +213,8 @@ impl Console {
             mode_fix: None,
             mode_fix_gave_up: BTreeSet::new(),
             kb_focus: false,
+            #[cfg(windows)]
+            hooked: false,
             held: BTreeSet::new(),
             prev_mods: [false; 4],
             vmods: BTreeMap::new(),
@@ -827,9 +832,31 @@ impl Console {
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
             let want = self.kb_focus && self.connected() && focused;
             crate::winkeys::set_active(want);
+            if want && !self.hooked {
+                // Windows can take the hook away while the window is in the background (or the
+                // PC sleeps or locks): start each turn at the keyboard with a fresh one.
+                crate::winkeys::rearm();
+            }
+            self.hooked = want;
             if want && crate::winkeys::running() {
                 self.take_hooked_keys(ctx);
-                return;
+                // A key the hook should have caught reached the window instead: Windows has
+                // taken the hook away. Put it back, and send these keys the ordinary way below,
+                // so typing carries on.
+                let missed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. })));
+                if !missed || !self.kb_focus {
+                    // The hook swallows keys before the window sees them; drop anything else so
+                    // it can't trigger the app's shortcuts. Keep the modifiers in step, so the
+                    // ordinary way starts cleanly if it's ever needed.
+                    let mods = ctx.input_mut(|i| {
+                        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
+                            | egui::Event::Cut | egui::Event::Paste(_)));
+                        i.modifiers
+                    });
+                    self.prev_mods = [mods.ctrl, mods.shift, mods.alt, mods.mac_cmd];
+                    return;
+                }
+                crate::winkeys::rearm();
             }
         }
         if !self.kb_focus || !self.connected() {
@@ -885,12 +912,6 @@ impl Console {
     /// Windows: the keys the hook caught since last time, sent on to the server.
     #[cfg(windows)]
     fn take_hooked_keys(&mut self, ctx: &egui::Context) {
-        // The hook swallows keys before the window sees them; drop any typing that still came
-        // through (e.g. from an on-screen keyboard), so it can't trigger the app's shortcuts.
-        ctx.input_mut(|i| {
-            i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
-                | egui::Event::Cut | egui::Event::Paste(_)))
-        });
         for (u, down) in crate::winkeys::take() {
             if down {
                 // Held keys repeat on this PC; the server repeats them itself.
@@ -1158,7 +1179,10 @@ impl Console {
                 if hovering && !self.rel_mode && !grabbing {
                     ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
-                if resp.clicked_elsewhere() && !self.locked {
+                // Clicking the on-screen keyboard doesn't take the keyboard back from the server,
+                // so the real keyboard keeps working alongside it.
+                let on_vkb = self.vkb_rect.is_some_and(|r| ctx.input(|i| i.pointer.interact_pos()).is_some_and(|q| r.contains(q)));
+                if resp.clicked_elsewhere() && !self.locked && !on_vkb {
                     self.kb_focus = false;
                 }
                 if live && !grabbing {
