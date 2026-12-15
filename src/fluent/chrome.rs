@@ -672,7 +672,7 @@ impl Console {
             if this.has_drive() {
                 let on_server = this.st.drive_on_server == Some(true);
                 let label = if on_server { "Move USB drive to this PC" } else { "Move USB drive to server" };
-                item(ui, Some(Glyph::Plug), label, "", on, false, Action::ToggleDrive);
+                item(ui, Some(Glyph::Sync), label, "", on, false, Action::ToggleDrive);
             }
             // An Openterface's picture is digital: nothing to adjust.
             if !this.openterface() {
