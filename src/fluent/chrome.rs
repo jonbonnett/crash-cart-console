@@ -669,6 +669,11 @@ impl Console {
                 item(ui, None, label, "", on, on && this.st.leds & bit != 0, a);
             }
             menu_separator(ui);
+            if this.has_drive() {
+                let on_server = this.st.drive_on_server == Some(true);
+                let label = if on_server { "Move USB drive to this PC" } else { "Move USB drive to server" };
+                item(ui, Some(Glyph::Plug), label, "", on, false, Action::ToggleDrive);
+            }
             // An Openterface's picture is digital: nothing to adjust.
             if !this.openterface() {
                 item(ui, Some(Glyph::Sync), "Auto-adjust picture", "", on, false, Action::AutoAdjust);
@@ -1183,6 +1188,16 @@ impl Console {
     fn settings_advanced_openterface(&mut self, ui: &mut Ui) {
         if !self.st.km_okay {
             info_bar(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
+        }
+        if self.has_drive() {
+            section(ui, "USB drive");
+            card_row(ui, "USB drive is on", "The KVM-Go's microSD card shows up as a USB drive on one side at a time. Eject it on this PC before you move it to the server.", |ui| {
+                let items = vec!["This PC".to_string(), "Server".to_string()];
+                let mut i = self.st.drive_on_server.unwrap_or(false) as usize;
+                if combo(ui, "usb-drive", &mut i, &items, 140.0) {
+                    self.set_drive(i == 1);
+                }
+            });
         }
         section(ui, "Keyboard and mouse");
         card_row(ui, "Let go of all keys", "Release every key and mouse button on the server.", |ui| {

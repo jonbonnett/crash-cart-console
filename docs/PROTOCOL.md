@@ -182,6 +182,9 @@ it. Replies use cmd | 0x80 (cmd | 0xC0 for an error).
 - `02` keyboard, 8 bytes: modifier bits (bit n = HID 0xE0+n), 0, up to six HID key codes.
 - `04` absolute mouse, 7 bytes: `02`, buttons, x (u16 LE, 0-4095), y (u16 LE, 0-4095), wheel.
 - `05` relative mouse, 5 bytes: `01`, buttons, dx (i8), dy (i8), wheel.
+- `17` USB drive (KVM-Go's CH32V208 only), 5 bytes: four zeros, then 0 (to this computer),
+  1 (to the server) or 3 (ask). Reply `97`: the side it's on (0 or 1). The app asks every 2 s
+  while connected, so a switch made elsewhere shows up too.
 - Wheel: notches as i8, positive = up (the app's 120-per-notch, up-negative value is turned
   around).
 

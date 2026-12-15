@@ -24,6 +24,8 @@ pub enum Action {
     BootKey(usize),
     StopBootKey,
     AutoAdjust,
+    /// Openterface KVM-Go: move its USB drive to the other side.
+    ToggleDrive,
     ReplugKeyboard,
     Connect,
     Disconnect,

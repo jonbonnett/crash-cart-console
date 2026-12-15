@@ -327,6 +327,14 @@ pub fn parse_versions(a: &[u8]) -> (u32, Vec<(String, String)>, u8) {
     (stamp, rows, f[58])
 }
 
+/// Not the dongle's: the app's own message for the Openterface KVM-Go's USB drive
+/// (`openterface.rs`). One byte follows: 1 to put the drive on the server, 0 on this computer.
+pub const DRIVE_MSG: u8 = b'#';
+
+pub fn drive_msg(to_server: bool) -> Vec<u8> {
+    vec![DRIVE_MSG, to_server as u8]
+}
+
 pub fn key_msg(usage: u8, down: bool, all_up: bool) -> Vec<u8> {
     vec![b'k', usage, 0, down as u8, all_up as u8]
 }

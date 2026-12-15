@@ -59,6 +59,8 @@ struct DevState {
     main_stamp: Option<u32>,
     ddc_which: u8,
     vmode_text: Option<String>,
+    /// Openterface KVM-Go: where its USB drive is (true: on the server), once it has said.
+    drive_on_server: Option<bool>,
 }
 
 /// Steps the app takes, on its own, when the dongle reports a picture size no server sends
@@ -264,6 +266,25 @@ impl Console {
     pub(crate) fn openterface(&self) -> bool {
         self.dongle.as_ref().is_some_and(|d| d.kind == usbdev::Kind::Openterface)
     }
+    /// Whether the connected adapter has a USB drive to switch (the KVM-Go, once it answered).
+    pub(crate) fn has_drive(&self) -> bool {
+        self.openterface() && self.st.drive_on_server.is_some()
+    }
+    /// Moves the KVM-Go's USB drive to the server or to this computer.
+    pub(crate) fn set_drive(&mut self, to_server: bool) {
+        if self.st.drive_on_server == Some(to_server) {
+            return;
+        }
+        self.send(proto::drive_msg(to_server));
+        self.message = format!("Moving the USB drive to {}…", if to_server { "the server" } else { crate::platform::THIS_COMPUTER });
+    }
+    fn drive_text(on_server: bool) -> String {
+        if on_server {
+            "The USB drive is on the server now.".into()
+        } else {
+            format!("The USB drive is on {} now.", crate::platform::THIS_COMPUTER)
+        }
+    }
     /// The adapter's short name for messages.
     pub(crate) fn adapter_name(&self) -> &'static str {
         self.dongle.as_ref().map(|d| d.name).unwrap_or("dongle")
@@ -378,6 +399,12 @@ impl Console {
                 DevEvent::Versions(rows) => {
                     self.st.versions = rows;
                     self.st.need_versions = false;
+                }
+                DevEvent::Drive(on_server) => {
+                    if self.st.drive_on_server.is_some() && self.st.drive_on_server != Some(on_server) {
+                        self.message = Self::drive_text(on_server);
+                    }
+                    self.st.drive_on_server = Some(on_server);
                 }
                 DevEvent::Stop(why) => {
                     // Needs the user (e.g. camera permission): stop trying until they press

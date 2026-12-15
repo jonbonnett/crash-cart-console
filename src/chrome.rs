@@ -606,6 +606,14 @@ impl Console {
                 }
             }
             ui.separator();
+            if this.has_drive() {
+                let on_server = this.st.drive_on_server == Some(true);
+                let label = if on_server { "Move USB Drive to This Mac" } else { "Move USB Drive to Server" };
+                if item(ui, label, on, false) {
+                    this.set_drive(!on_server);
+                    this.popup = 0;
+                }
+            }
             // An Openterface's picture is digital: nothing to adjust.
             if !this.openterface() && item(ui, "Auto-Adjust Picture", on, false) {
                 chosen = Some(Action::AutoAdjust);
@@ -1122,6 +1130,17 @@ impl Console {
         });
         if !self.st.km_okay {
             form_note(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
+        }
+        if self.has_drive() {
+            form_separator(ui);
+            form_row(ui, "USB drive:", |ui| {
+                let mut on_server = self.st.drive_on_server.unwrap_or(false);
+                let dark = ui.visuals().dark_mode;
+                if segmented(ui, &mut on_server, &[(false, "This Mac"), (true, "Server")], dark) {
+                    self.set_drive(on_server);
+                }
+            });
+            form_note(ui, "The KVM-Go's microSD card shows up as a USB drive on one side at a time. Eject it on this Mac before you move it to the server.");
         }
         form_separator(ui);
         self.usb_devices(ui);
