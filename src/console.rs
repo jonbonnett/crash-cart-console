@@ -917,10 +917,16 @@ impl Console {
         }
         for e in events {
             if let egui::Event::Key { key, physical_key, pressed, repeat, .. } = e {
+                let Some(u) = proto::hid_for(physical_key.unwrap_or(key)) else { continue };
                 if repeat {
+                    // The server repeats held keys itself, except through an Openterface,
+                    // which taps keys instead of holding them: there this computer's repeat
+                    // carries on tapping.
+                    if self.openterface() && self.held.contains(&u) {
+                        self.send(proto::key_msg(u, true, false));
+                    }
                     continue;
                 }
-                let Some(u) = proto::hid_for(physical_key.unwrap_or(key)) else { continue };
                 if pressed {
                     self.key(u, true);
                 } else if self.held.contains(&u) {
@@ -938,9 +944,12 @@ impl Console {
     fn take_hooked_keys(&mut self, ctx: &egui::Context) {
         for (u, down) in crate::winkeys::take() {
             if down {
-                // Held keys repeat on this PC; the server repeats them itself.
+                // Held keys repeat on this PC; the server repeats them itself (an Openterface
+                // taps keys instead of holding them, so there the repeats carry on tapping).
                 if !self.held.contains(&u) {
                     self.key(u, true);
+                } else if self.openterface() && !proto::is_modifier(u) {
+                    self.send(proto::key_msg(u, true, false));
                 }
             } else if self.held.contains(&u) {
                 self.key(u, false);
