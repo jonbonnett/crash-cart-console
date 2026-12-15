@@ -169,6 +169,54 @@ fn bar_text_button(ui: &mut Ui, label: &str, tip: &str, enabled: bool) -> Respon
     resp.on_hover_text(tip)
 }
 
+/// Two toggle buttons joined into one control: the selected side is filled with the accent
+/// colour (a checked ToggleButton), the other is a plain button. `tips` line up with `options`.
+fn toggle_pair<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str); 2], tips: &[&str; 2], enabled: bool) -> bool {
+    let mut changed = false;
+    let h = 32.0;
+    let pad = 12.0;
+    let widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), body(), text()).size().x + pad * 2.0).collect();
+    let w = widths.iter().sum::<f32>().max(0.0);
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
+    let top = outer.center().y - h / 2.0;
+    let mut x = outer.min.x;
+    let r = CONTROL_RADIUS;
+    for (i, ((v, label), bw)) in options.iter().zip(&widths).enumerate() {
+        let rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(*bw, h));
+        x += bw;
+        let id = ui.id().with(("toggle-pair", i, *label));
+        let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+        let on = *value == *v;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, on, *label));
+        let rounding = if i == 0 { Rounding { nw: r, sw: r, ne: 0.0, se: 0.0 } } else { Rounding { nw: 0.0, sw: 0.0, ne: r, se: r } };
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = match (on, enabled && resp.hovered(), pressed) {
+            (true, _, true) => accent_press(),
+            (true, true, _) => accent_hover(),
+            (true, _, _) => accent(),
+            (false, _, true) => subtle_press(),
+            (false, true, _) => subtle_hover(),
+            _ => control(),
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, rounding, if enabled { fill } else { control() });
+        let c = if !enabled { text_off() } else if on { on_accent() } else { text() };
+        p.text(rect.center(), Align2::CENTER_CENTER, *label, body(), c);
+        if resp.has_focus() {
+            focus_ring(p, rect);
+        }
+        if resp.on_hover_text(tips[i]).clicked() && !on {
+            *value = *v;
+            changed = true;
+        }
+    }
+    let frame = Rect::from_min_size(Pos2::new(outer.min.x, top), Vec2::new(w, h));
+    let p = ui.painter();
+    p.rect_stroke(frame, Rounding::same(r), Stroke::new(1.0_f32, control_stroke()));
+    p.vline(outer.min.x + widths[0], (top + 1.0)..=(top + h - 1.0), Stroke::new(1.0_f32, control_stroke()));
+    changed
+}
+
 /// A vertical separator between groups of command bar buttons (AppBarSeparator).
 fn bar_separator(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(9.0, 36.0), Sense::hover());
@@ -547,6 +595,22 @@ impl Console {
                             self.toggle_popup(1);
                         }
                         bar_separator(ui);
+                        if self.has_drive() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("USB drive").font(caption()).color(muted()))
+                                .on_hover_text("The KVM-Go's microSD card shows up as a USB drive on one side at a time.");
+                            ui.add_space(6.0);
+                            let mut on_server = self.st.drive_on_server.unwrap_or(false);
+                            let tips = [
+                                "Use the USB drive on this PC. Eject it on the server first, so no files are lost.",
+                                "Move the USB drive to the server. Eject it on this PC first, or files may be lost.",
+                            ];
+                            if toggle_pair(ui, &mut on_server, &[(false, "This PC"), (true, "Server")], &tips, on) {
+                                self.set_drive(on_server);
+                            }
+                            ui.add_space(2.0);
+                            bar_separator(ui);
+                        }
                         let fit = self.zoom == Zoom::Fit;
                         let (g, name, tip) = if fit {
                             (Glyph::ActualSize, "Actual size", "Actual size (100%)")
@@ -1247,16 +1311,6 @@ impl Console {
     fn settings_advanced_openterface(&mut self, ui: &mut Ui) {
         if !self.st.km_okay {
             info_bar(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
-        }
-        if self.has_drive() {
-            section(ui, "USB drive");
-            card_row(ui, "USB drive is on", "The KVM-Go's microSD card shows up as a USB drive on one side at a time. Eject it on this PC before you move it to the server.", |ui| {
-                let items = vec!["This PC".to_string(), "Server".to_string()];
-                let mut i = self.st.drive_on_server.unwrap_or(false) as usize;
-                if combo(ui, "usb-drive", &mut i, &items, 140.0) {
-                    self.set_drive(i == 1);
-                }
-            });
         }
         section(ui, "Keyboard and mouse");
         card_row(ui, "Let go of all keys", "Release every key and mouse button on the server.", |ui| {
