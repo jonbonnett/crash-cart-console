@@ -169,6 +169,34 @@ fn bar_text_button(ui: &mut Ui, label: &str, tip: &str, enabled: bool) -> Respon
     resp.on_hover_text(tip)
 }
 
+/// A command bar button with a text label and a chevron that opens a menu (DropDownButton).
+fn bar_dropdown_button(ui: &mut Ui, label: &str, tip: &str, open: bool, enabled: bool) -> Response {
+    let c = if enabled { text() } else { text_off() };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), body(), c);
+    let w = galley.size().x + 12.0 + 8.0 + 12.0 + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), if enabled { Sense::click() } else { Sense::hover() });
+    name_it(&resp, egui::WidgetType::ComboBox, label);
+    let p = ui.painter();
+    let fill = if !enabled {
+        Color32::TRANSPARENT
+    } else if resp.is_pointer_button_down_on() || open {
+        subtle_press()
+    } else if resp.hovered() {
+        subtle_hover()
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(rect, Rounding::same(CONTROL_RADIUS), fill);
+    let gy = rect.center().y - galley.size().y / 2.0;
+    let gw = galley.size().x;
+    p.galley(Pos2::new(rect.min.x + 12.0, gy), galley, c);
+    glyph(p, Pos2::new(rect.min.x + 12.0 + gw + 8.0 + 6.0, rect.center().y), Glyph::ChevronDown, 12.0, c, false);
+    if resp.has_focus() {
+        focus_ring(p, rect);
+    }
+    resp.on_hover_text(tip)
+}
+
 /// A vertical separator between groups of command bar buttons (AppBarSeparator).
 fn bar_separator(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(9.0, 36.0), Sense::hover());
@@ -547,6 +575,23 @@ impl Console {
                             self.toggle_popup(1);
                         }
                         bar_separator(ui);
+                        let drive = if self.has_drive() {
+                            let side = if self.st.drive_on_server == Some(true) { "Server" } else { "PC" };
+                            let d = bar_dropdown_button(
+                                ui,
+                                &format!("USB: {side}"),
+                                "USB drive: choose whether the KVM-Go's microSD card shows up on this PC or on the server. Eject it on this PC before you move it.",
+                                self.popup == 3,
+                                on,
+                            );
+                            if d.clicked() {
+                                self.toggle_popup(3);
+                            }
+                            bar_separator(ui);
+                            Some(d)
+                        } else {
+                            None
+                        };
                         let fit = self.zoom == Zoom::Fit;
                         let (g, name, tip) = if fit {
                             (Glyph::ActualSize, "Actual size", "Actual size (100%)")
@@ -569,6 +614,9 @@ impl Console {
                             self.toggle_popup(2);
                         }
                         self.boot_flyout(ctx, &boot);
+                        if let Some(d) = &drive {
+                            self.drive_menu(ctx, d);
+                        }
                         self.more_menu(ctx, &more);
                     });
                 });
@@ -663,6 +711,33 @@ impl Console {
                     this.start_boot_key(this.repeat_key);
                 }
                 this.popup = 0;
+            }
+        });
+    }
+
+    /// The USB drive menu: which side the KVM-Go's microSD card shows up on, with a check on
+    /// the current one.
+    fn drive_menu(&mut self, ctx: &egui::Context, button: &Response) {
+        let on = self.connected();
+        self.menu(ctx, 3, button, 260.0, |this, ui| {
+            let on_server = this.st.drive_on_server == Some(true);
+            let mut pick = None;
+            if menu_item(ui, None, "This PC", "", on, !on_server) {
+                pick = Some(false);
+            }
+            if menu_item(ui, None, "Server", "", on, on_server) {
+                pick = Some(true);
+            }
+            menu_separator(ui);
+            ui.add_space(4.0);
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 4.0)).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new("Eject the drive on this PC before you move it to the server.").font(caption()).color(muted())).wrap());
+            });
+            if let Some(v) = pick {
+                this.popup = 0;
+                if v != on_server {
+                    this.set_drive(v);
+                }
             }
         });
     }
@@ -1247,16 +1322,6 @@ impl Console {
     fn settings_advanced_openterface(&mut self, ui: &mut Ui) {
         if !self.st.km_okay {
             info_bar(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
-        }
-        if self.has_drive() {
-            section(ui, "USB drive");
-            card_row(ui, "USB drive is on", "The KVM-Go's microSD card shows up as a USB drive on one side at a time. Eject it on this PC before you move it to the server.", |ui| {
-                let items = vec!["This PC".to_string(), "Server".to_string()];
-                let mut i = self.st.drive_on_server.unwrap_or(false) as usize;
-                if combo(ui, "usb-drive", &mut i, &items, 140.0) {
-                    self.set_drive(i == 1);
-                }
-            });
         }
         section(ui, "Keyboard and mouse");
         card_row(ui, "Let go of all keys", "Release every key and mouse button on the server.", |ui| {

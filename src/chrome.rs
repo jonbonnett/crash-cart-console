@@ -262,6 +262,12 @@ fn text_button(ui: &mut egui::Ui, label: &str, help: &str, enabled: bool) -> egu
 
 /// A macOS segmented control. `dark` picks the dark look (dark mode, or a HUD panel).
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], dark: bool) -> bool {
+    segmented_with_help(ui, value, options, &[], dark)
+}
+
+/// A segmented control with a hover tooltip on each segment (`helps` lines up with `options`),
+/// as the Mac guidelines ask for in toolbars.
+fn segmented_with_help<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], helps: &[&str], dark: bool) -> bool {
     let mut changed = false;
     let track = if dark { Color32::from_rgb(44, 44, 46) } else { Color32::from_rgb(222, 222, 222) };
     let sel = if dark { Color32::from_rgb(92, 92, 95) } else { Color32::WHITE };
@@ -269,14 +275,17 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(
     egui::Frame::none().fill(track).rounding(Rounding::same(7.0)).inner_margin(egui::Margin::same(2.0)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (v, label) in options {
+            for (i, (v, label)) in options.iter().enumerate() {
                 let on = *value == *v;
                 let b = egui::Button::new(RichText::new(*label).size(12.0).color(fg))
                     .fill(if on { sel } else { Color32::TRANSPARENT })
                     .stroke(if on && !dark { Stroke::new(0.5_f32, Color32::from_black_alpha(25)) } else { Stroke::NONE })
                     .rounding(Rounding::same(5.0))
                     .min_size(Vec2::new(if dark { 52.0 } else { 64.0 }, 20.0));
-                let resp = ui.add(b);
+                let mut resp = ui.add(b);
+                if let Some(h) = helps.get(i) {
+                    resp = resp.on_hover_text(*h);
+                }
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, *label));
                 if resp.clicked() && !on {
                     *value = *v;
@@ -478,6 +487,10 @@ impl Console {
                         let boot = icon_button(ui, Icon::Tap, "One-Tap Key", &help, self.repeat.is_some(), on);
                         self.boot_popup(ui, &boot);
                         ui.separator();
+                        if self.has_drive() {
+                            self.drive_switch(ui);
+                            ui.separator();
+                        }
                         let fit = self.zoom == Zoom::Fit;
                         let (icon, help) = if fit {
                             (Icon::Fit, "Fit to window (click for actual size)")
@@ -505,6 +518,23 @@ impl Console {
             });
         self.bar_rect = Some(r.response.rect);
         self.type_box(ctx, r.response.rect);
+    }
+
+    /// The KVM-Go USB drive switch in the toolbar: which side its microSD card shows up on.
+    fn drive_switch(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("USB Drive").size(11.5).color(hud_muted()))
+            .on_hover_text("The KVM-Go's microSD card shows up as a USB drive on one side at a time.");
+        ui.add_space(4.0);
+        let mut on_server = self.st.drive_on_server.unwrap_or(false);
+        let helps = [
+            "Use the USB drive on this Mac. Eject it on the server first, so no files are lost.",
+            "Move the USB drive to the server. Eject it on this Mac first, or files may be lost.",
+        ];
+        if segmented_with_help(ui, &mut on_server, &[(false, "This Mac"), (true, "Server")], &helps, true) {
+            self.set_drive(on_server);
+        }
+        ui.add_space(2.0);
     }
 
     /// A HUD popover hanging under a toolbar button, with an arrow pointing at it. Closes when
