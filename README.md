@@ -71,6 +71,9 @@ needs installing.
   that's how a Mac app reads the KVM-Go's picture. (Changed your mind? System Settings →
   Privacy & Security → Camera.) A rebuilt, ad-hoc-signed app can be asked again.
 - **Windows:** Windows has the drivers for both parts built in.
+- **USB drive:** the KVM-Go's microSD card appears as a USB drive on one side at a time.
+  Switch it between this computer and the server in Settings → Advanced, or from the toolbar's
+  More menu. Eject it before moving it away from this computer.
 - The picture is digital, so the Picture settings (sharpness, position, noise) and the
   dongle's files and firmware don't apply and are hidden. The picture comes in at the largest
   capture size up to 1920 × 1600 (normally 1920 × 1080), scaled by the KVM-Go from whatever the

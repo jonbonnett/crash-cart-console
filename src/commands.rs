@@ -95,6 +95,7 @@ impl Console {
                 self.message = "Adjusting the picture…".into();
             }
             Action::ReplugKeyboard if on => self.cmd(b'h'),
+            Action::ToggleDrive if on && self.has_drive() => self.set_drive(self.st.drive_on_server != Some(true)),
             Action::Connect => {
                 self.auto_connect = true;
                 self.try_connect(true);

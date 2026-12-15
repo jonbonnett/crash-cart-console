@@ -89,6 +89,11 @@ pub mod ch9329 {
     pub const KEYBOARD: u8 = 0x02;
     pub const MOUSE_ABS: u8 = 0x04;
     pub const MOUSE_REL: u8 = 0x05;
+    /// KVM-Go only (its CH32V208): which side its USB drive (microSD slot) is on.
+    pub const DRIVE: u8 = 0x17;
+    pub const DRIVE_TO_HOST: u8 = 0x00;
+    pub const DRIVE_TO_SERVER: u8 = 0x01;
+    pub const DRIVE_QUERY: u8 = 0x03;
     /// Absolute mouse positions run from 0 to this, whatever the server's screen size.
     pub const ABS_MAX: u32 = 4095;
 
@@ -123,6 +128,13 @@ pub mod ch9329 {
     /// Relative mouse: buttons, a move of -127..=127 each way, and the wheel.
     pub fn mouse_rel(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Vec<u8> {
         frame(MOUSE_REL, &[0x01, buttons, dx as u8, dy as u8, wheel as u8])
+    }
+
+    /// Moves the KVM-Go's USB drive to this computer or the server, or asks where it is
+    /// (`DRIVE_QUERY`). Four reserved bytes, then the side. The answer, `0x97`, carries the
+    /// side it's on: 0 this computer, 1 the server.
+    pub fn drive(side: u8) -> Vec<u8> {
+        frame(DRIVE, &[0, 0, 0, 0, side])
     }
 
     /// Picks whole frames out of the bytes the chip sends, skipping noise and bad checksums.
@@ -370,6 +382,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         let chip = chip.clone();
         let gone = gone.clone();
         let wake = wake.clone();
+        let etx = etx.clone();
         thread::spawn(move || {
             let mut parser = ch9329::Parser::default();
             let mut buf = [0u8; 256];
@@ -383,6 +396,13 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                                 read_info(&mut c, &data);
                                 if c.leds != before {
                                     wake();
+                                }
+                            } else if cmd == ch9329::DRIVE | 0x80 {
+                                if let Some(&side) = data.first() {
+                                    if side <= 1 {
+                                        let _ = etx.send(DevEvent::Drive(side == ch9329::DRIVE_TO_SERVER));
+                                        wake();
+                                    }
                                 }
                             }
                         }
@@ -398,6 +418,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     }
 
     // The app's messages, turned into the chip's.
+    let has_drive = found.hid == Some(KVM_GO_HID);
     {
         let alive = alive.clone();
         let model = found.model;
@@ -406,6 +427,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
             let mut port = port;
             let mut keys = Keys::default();
             let mut last_info = Instant::now() - Duration::from_secs(10);
+            let mut last_drive = Instant::now() - Duration::from_secs(10);
             while alive.load(Ordering::SeqCst) {
                 let msg = match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(m) => m,
@@ -426,9 +448,20 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                             last_info = Instant::now();
                             frames.push(ch9329::frame(ch9329::GET_INFO, &[]));
                         }
+                        // Where the USB drive is (it can also be switched by other apps). Only
+                        // the KVM-Go's own chip has a drive; a Mini-KVM's CH9329 doesn't.
+                        if has_drive && last_drive.elapsed() >= Duration::from_secs(2) {
+                            last_drive = Instant::now();
+                            frames.push(ch9329::drive(ch9329::DRIVE_QUERY));
+                        }
                         let s = status(&video, &chip.lock().unwrap(), *misc.lock().unwrap(), port.is_some());
                         let _ = etx.send(DevEvent::Reply(b'S', s.to_bytes()));
                         wake();
+                    }
+                    Some(proto::DRIVE_MSG) if has_drive && msg.len() >= 2 => {
+                        let side = if msg[1] != 0 { ch9329::DRIVE_TO_SERVER } else { ch9329::DRIVE_TO_HOST };
+                        frames.push(ch9329::drive(side));
+                        frames.push(ch9329::drive(ch9329::DRIVE_QUERY));
                     }
                     Some(b'v') => {
                         let _ = etx.send(DevEvent::Versions(details(model, &video, &chip.lock().unwrap())));
@@ -510,6 +543,16 @@ mod tests {
         // "a" down: 57 AB 00 02 08 00 00 04 00 00 00 00 00 10.
         assert_eq!(ch9329::keyboard(0, &[0x04]), vec![0x57, 0xAB, 0x00, 0x02, 0x08, 0, 0, 0x04, 0, 0, 0, 0, 0, 0x10]);
         assert_eq!(ch9329::keyboard(0, &[]), vec![0x57, 0xAB, 0x00, 0x02, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0x0C]);
+    }
+
+    #[test]
+    fn drive_switch_frames() {
+        // To the server: 57 AB 00 17 05 00 00 00 00 01, checksum 0x1F.
+        assert_eq!(ch9329::drive(ch9329::DRIVE_TO_SERVER), vec![0x57, 0xAB, 0x00, 0x17, 0x05, 0, 0, 0, 0, 0x01, 0x1F]);
+        assert_eq!(*ch9329::drive(ch9329::DRIVE_QUERY).last().unwrap(), 0x21);
+        let mut p = ch9329::Parser::default();
+        let got = p.push(&ch9329::frame(0x97, &[0x01]));
+        assert_eq!(got, vec![(0x97, vec![0x01])]);
     }
 
     #[test]

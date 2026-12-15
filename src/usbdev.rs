@@ -175,6 +175,8 @@ pub enum DevEvent {
     /// Something the user has to fix before it can work (e.g. no permission to read the
     /// Openterface's picture): stop trying by ourselves and show this.
     Stop(String),
+    /// Where the Openterface KVM-Go's USB drive is: true on the server, false on this computer.
+    Drive(bool),
 }
 
 /// Which adapter is on the other end. The app speaks the StarTech dongle's messages to both;
