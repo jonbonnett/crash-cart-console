@@ -12,6 +12,8 @@ pub enum Action {
     Settings,
     Snapshot,
     TypeText,
+    /// Text from Screen: read the text in part of the picture and copy it.
+    CopyText,
     FitWindow,
     ActualSize,
     ToggleKeyboard,
@@ -77,6 +79,7 @@ mod imp {
             let settings = item("Settings…", Action::Settings, Some(Accelerator::new(Some(Modifiers::META), Code::Comma)));
             let snapshot = item("Save Snapshot to Desktop", Action::Snapshot, None);
             let type_text = item("Type Text on Server…", Action::TypeText, None);
+            let copy_text = item("Copy Text from Screen", Action::CopyText, None);
             let ctrl_alt_del = item("Send Ctrl-Alt-Delete", Action::CtrlAltDel, None);
             let win = item("Send Windows Key", Action::WindowsKey, None);
             let auto = item("Auto-Adjust Picture", Action::AutoAdjust, None);
@@ -131,6 +134,7 @@ mod imp {
                 &PredefinedMenuItem::paste(None),
                 &PredefinedMenuItem::select_all(None),
                 &PredefinedMenuItem::separator(),
+                &copy_text,
                 &type_text,
             ]).ok()?;
             let view = Submenu::with_items("View", true, &[
@@ -180,7 +184,7 @@ mod imp {
                 c.request_repaint();
             }));
 
-            let mut server_items = vec![ctrl_alt_del, win, auto, replug, type_text, snapshot];
+            let mut server_items = vec![ctrl_alt_del, win, auto, replug, type_text, copy_text, snapshot];
             server_items.extend(boot_items);
             Some(MacMenu {
                 _menu: menu,

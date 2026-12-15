@@ -73,6 +73,7 @@ impl Console {
                 self.type_focus = true;
                 self.kb_focus = false;
             }
+            Action::CopyText if on => self.start_text_grab(ctx),
             Action::FitWindow => self.zoom = Zoom::Fit,
             Action::ActualSize => self.zoom = Zoom::Scale(1.0),
             Action::ToggleKeyboard => self.show_keyboard = !self.show_keyboard,
