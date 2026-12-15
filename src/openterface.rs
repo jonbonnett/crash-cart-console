@@ -18,7 +18,7 @@ use crate::capture::{self, VideoState};
 use crate::proto::{self, Status, TileDecoder};
 use crate::usbdev::{DevEvent, Dongle, Kind, Waker};
 use std::io::{Read, Write};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -175,40 +175,50 @@ pub mod ch9329 {
     }
 }
 
-/// The keys held on the server, kept as the chip wants them: one whole report each time.
+/// The modifier keys held on the server, kept as the chip wants them: one whole report each
+/// time.
+///
+/// Other keys are tapped, not held: a press goes out as the key's report and, `TAP_HOLD`
+/// later, the same report without it; the key's release then sends nothing. The chip repeats
+/// its last report to the server for as long as it stands, and some servers' setup screens
+/// and boot menus take every copy as another press: one arrow press held for a moment raced
+/// down a boot menu. Holding a key still repeats it, through this computer's own key repeat.
 #[derive(Default)]
 struct Keys {
     mods: u8,
-    held: Vec<u8>,
 }
 
 impl Keys {
-    /// Applies one of the app's key messages; returns the report to send.
-    fn apply(&mut self, usage: u8, down: bool, all_up: bool) -> Vec<u8> {
+    /// Applies one of the app's key messages; returns the reports to send, in order, with
+    /// `TAP_HOLD` between them.
+    fn apply(&mut self, usage: u8, down: bool, all_up: bool) -> Vec<Vec<u8>> {
+        if all_up {
+            self.mods = 0;
+            if down && !proto::is_modifier(usage) {
+                return vec![ch9329::keyboard(0, &[usage]), ch9329::keyboard(0, &[])];
+            }
+            return vec![ch9329::keyboard(0, &[])];
+        }
         if proto::is_modifier(usage) {
             let bit = 1u8 << (usage - 0xE0);
             if down { self.mods |= bit } else { self.mods &= !bit }
+            vec![ch9329::keyboard(self.mods, &[])]
         } else if down {
-            if !self.held.contains(&usage) {
-                self.held.push(usage);
-            }
+            vec![ch9329::keyboard(self.mods, &[usage]), ch9329::keyboard(self.mods, &[])]
         } else {
-            self.held.retain(|k| *k != usage);
+            Vec::new() // already let go when it was tapped
         }
-        if all_up {
-            self.mods = 0;
-            self.held.clear();
-        }
-        // A report holds six keys; the most recent six win.
-        let skip = self.held.len().saturating_sub(6);
-        ch9329::keyboard(self.mods, &self.held[skip..])
     }
     fn clear(&mut self) -> Vec<u8> {
         self.mods = 0;
-        self.held.clear();
         ch9329::keyboard(0, &[])
     }
 }
+
+/// How long a tapped key stays down on the server: long enough for the server to read the
+/// report once (it asks the chip every few milliseconds), short enough that it doesn't read
+/// it again and again.
+const TAP_HOLD: Duration = Duration::from_millis(12);
 
 /// Wheel steps: the app counts 120 per notch, scrolling up negative; the chip wants notches,
 /// up positive.
@@ -230,7 +240,7 @@ fn scale(v: i32, size: u32) -> u16 {
 /// Turns one of the app's messages into the chip's frames (key and mouse messages only).
 fn translate(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
     match msg {
-        [b'k', usage, _meta, down, all_up] => vec![keys.apply(*usage, *down != 0, *all_up != 0)],
+        [b'k', usage, _meta, down, all_up] => keys.apply(*usage, *down != 0, *all_up != 0),
         [b'm', abs, buttons, x0, x1, y0, y1, z0, z1] => {
             let x = i16::from_be_bytes([*x0, *x1]) as i32;
             let y = i16::from_be_bytes([*y0, *y1]) as i32;
@@ -372,6 +382,11 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     // Mac may first ask the user for permission); problems come back as events.
     capture::start(found.video, decoder, video.clone(), dongle.paused.clone(), alive.clone(), etx.clone(), wake.clone());
 
+    // Keyboard reports the chip has taken (it answers each one); counted so a report it
+    // didn't take can be sent again. A lost key-up leaves the key held on the server, which
+    // then repeats it.
+    let key_acks = Arc::new(AtomicU32::new(0));
+
     // Replies from the chip.
     let reader = match &port {
         Some(p) => p.try_clone().ok(),
@@ -383,6 +398,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         let gone = gone.clone();
         let wake = wake.clone();
         let etx = etx.clone();
+        let key_acks = key_acks.clone();
         thread::spawn(move || {
             let mut parser = ch9329::Parser::default();
             let mut buf = [0u8; 256];
@@ -390,7 +406,9 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                 match r.read(&mut buf) {
                     Ok(n) => {
                         for (cmd, data) in parser.push(&buf[..n]) {
-                            if cmd == ch9329::GET_INFO | 0x80 {
+                            if cmd == ch9329::KEYBOARD | 0x80 && data.first() == Some(&0) {
+                                key_acks.fetch_add(1, Ordering::SeqCst);
+                            } else if cmd == ch9329::GET_INFO | 0x80 {
                                 let mut c = chip.lock().unwrap();
                                 let before = c.leds;
                                 read_info(&mut c, &data);
@@ -426,6 +444,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         thread::spawn(move || {
             let mut port = port;
             let mut keys = Keys::default();
+            let mut unanswered = 0u32;
             let mut last_info = Instant::now() - Duration::from_secs(10);
             let mut last_drive = Instant::now() - Duration::from_secs(10);
             while alive.load(Ordering::SeqCst) {
@@ -475,10 +494,34 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     _ => {} // the dongle's FPGA, firmware, phase and so on: nothing to do here
                 }
                 if let Some(p) = &mut port {
+                    let mut after_key = false;
                     for f in frames {
-                        if let Err(e) = p.write_all(&f) {
-                            gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
-                            return;
+                        // Keyboard reports wait for the chip's answer, and go again if it
+                        // doesn't come (or it says the report was bad).
+                        let is_key = f.get(3) == Some(&ch9329::KEYBOARD);
+                        if is_key && after_key {
+                            thread::sleep(TAP_HOLD); // the second half of a tap
+                        }
+                        after_key = is_key;
+                        // A chip that never answers them isn't waited on.
+                        let wait = is_key && unanswered < 8 && chip.lock().unwrap().answered;
+                        let tries = if wait { KEY_TRIES } else { 1 };
+                        for t in 0..tries {
+                            let before = key_acks.load(Ordering::SeqCst);
+                            if let Err(e) = p.write_all(&f) {
+                                gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
+                                return;
+                            }
+                            if !wait {
+                                break;
+                            }
+                            if wait_for_ack(&key_acks, before) {
+                                unanswered = 0;
+                                break;
+                            }
+                            if t + 1 == tries {
+                                unanswered += 1;
+                            }
                         }
                     }
                 }
@@ -489,6 +532,21 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         });
     }
     Ok(dongle)
+}
+
+/// Sends of one keyboard report before giving up on the chip's answer.
+const KEY_TRIES: usize = 3;
+
+/// Waits briefly for the chip to answer a keyboard report (about 2 ms at 115200 baud, 25 ms at 9600).
+fn wait_for_ack(acks: &AtomicU32, before: u32) -> bool {
+    let until = Instant::now() + Duration::from_millis(40);
+    while Instant::now() < until {
+        if acks.load(Ordering::SeqCst) != before {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    false
 }
 
 /// The status the console expects from the dongle, made from what the picture and the chip
@@ -558,21 +616,25 @@ mod tests {
     #[test]
     fn keys_become_whole_reports() {
         let mut k = Keys::default();
+        let body = |r: &Vec<Vec<u8>>| r.iter().map(|f| f[5..13].to_vec()).collect::<Vec<_>>();
         let r = k.apply(proto::LSHIFT, true, false);
-        assert_eq!(&r[5..13], &[0x02, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(body(&r), vec![vec![0x02, 0, 0, 0, 0, 0, 0, 0]]);
+        // Shift+A: the A is tapped (down, then up again) with Shift held throughout.
         let r = k.apply(0x04, true, false);
-        assert_eq!(&r[5..13], &[0x02, 0, 0x04, 0, 0, 0, 0, 0]);
+        assert_eq!(body(&r), vec![vec![0x02, 0, 0x04, 0, 0, 0, 0, 0], vec![0x02, 0, 0, 0, 0, 0, 0, 0]]);
         let r = k.apply(proto::LSHIFT, false, false);
-        assert_eq!(&r[5..13], &[0, 0, 0x04, 0, 0, 0, 0, 0]);
-        let r = k.apply(0x04, false, true);
-        assert_eq!(&r[5..13], &[0; 8]);
+        assert_eq!(body(&r), vec![vec![0; 8]]);
+        // Letting go of a tapped key sends nothing; "all up" always sends an empty report.
+        assert!(k.apply(0x04, false, false).is_empty());
+        assert_eq!(body(&k.apply(0x04, false, true)), vec![vec![0; 8]]);
         // GUI (Windows key) is modifier bit 3; Ctrl+Alt+Del.
-        assert_eq!(k.apply(proto::LWIN, true, false)[5], 0x08);
+        assert_eq!(k.apply(proto::LWIN, true, false)[0][5], 0x08);
         k.clear();
         k.apply(proto::LCTRL, true, false);
         k.apply(proto::LALT, true, false);
         let r = k.apply(0x4C, true, false);
-        assert_eq!(&r[5..8], &[0x05, 0, 0x4C]);
+        assert_eq!(&r[0][5..8], &[0x05, 0, 0x4C]);
+        assert_eq!(&r[1][5..8], &[0x05, 0, 0]);
     }
 
     #[test]
