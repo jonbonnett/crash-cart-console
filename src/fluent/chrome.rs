@@ -169,32 +169,52 @@ fn bar_text_button(ui: &mut Ui, label: &str, tip: &str, enabled: bool) -> Respon
     resp.on_hover_text(tip)
 }
 
-/// A command bar button with a text label and a chevron that opens a menu (DropDownButton).
-fn bar_dropdown_button(ui: &mut Ui, label: &str, tip: &str, open: bool, enabled: bool) -> Response {
-    let c = if enabled { text() } else { text_off() };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), body(), c);
-    let w = galley.size().x + 12.0 + 8.0 + 12.0 + 10.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), if enabled { Sense::click() } else { Sense::hover() });
-    name_it(&resp, egui::WidgetType::ComboBox, label);
-    let p = ui.painter();
-    let fill = if !enabled {
-        Color32::TRANSPARENT
-    } else if resp.is_pointer_button_down_on() || open {
-        subtle_press()
-    } else if resp.hovered() {
-        subtle_hover()
-    } else {
-        Color32::TRANSPARENT
-    };
-    p.rect_filled(rect, Rounding::same(CONTROL_RADIUS), fill);
-    let gy = rect.center().y - galley.size().y / 2.0;
-    let gw = galley.size().x;
-    p.galley(Pos2::new(rect.min.x + 12.0, gy), galley, c);
-    glyph(p, Pos2::new(rect.min.x + 12.0 + gw + 8.0 + 6.0, rect.center().y), Glyph::ChevronDown, 12.0, c, false);
-    if resp.has_focus() {
-        focus_ring(p, rect);
+/// Two toggle buttons joined into one control: the selected side is filled with the accent
+/// colour (a checked ToggleButton), the other is a plain button. `tips` line up with `options`.
+fn toggle_pair<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str); 2], tips: &[&str; 2], enabled: bool) -> bool {
+    let mut changed = false;
+    let h = 32.0;
+    let pad = 12.0;
+    let widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), body(), text()).size().x + pad * 2.0).collect();
+    let w = widths.iter().sum::<f32>().max(0.0);
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
+    let top = outer.center().y - h / 2.0;
+    let mut x = outer.min.x;
+    let r = CONTROL_RADIUS;
+    for (i, ((v, label), bw)) in options.iter().zip(&widths).enumerate() {
+        let rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(*bw, h));
+        x += bw;
+        let id = ui.id().with(("toggle-pair", i, *label));
+        let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+        let on = *value == *v;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, on, *label));
+        let rounding = if i == 0 { Rounding { nw: r, sw: r, ne: 0.0, se: 0.0 } } else { Rounding { nw: 0.0, sw: 0.0, ne: r, se: r } };
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = match (on, enabled && resp.hovered(), pressed) {
+            (true, _, true) => accent_press(),
+            (true, true, _) => accent_hover(),
+            (true, _, _) => accent(),
+            (false, _, true) => subtle_press(),
+            (false, true, _) => subtle_hover(),
+            _ => control(),
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, rounding, if enabled { fill } else { control() });
+        let c = if !enabled { text_off() } else if on { on_accent() } else { text() };
+        p.text(rect.center(), Align2::CENTER_CENTER, *label, body(), c);
+        if resp.has_focus() {
+            focus_ring(p, rect);
+        }
+        if resp.on_hover_text(tips[i]).clicked() && !on {
+            *value = *v;
+            changed = true;
+        }
     }
-    resp.on_hover_text(tip)
+    let frame = Rect::from_min_size(Pos2::new(outer.min.x, top), Vec2::new(w, h));
+    let p = ui.painter();
+    p.rect_stroke(frame, Rounding::same(r), Stroke::new(1.0_f32, control_stroke()));
+    p.vline(outer.min.x + widths[0], (top + 1.0)..=(top + h - 1.0), Stroke::new(1.0_f32, control_stroke()));
+    changed
 }
 
 /// A vertical separator between groups of command bar buttons (AppBarSeparator).
@@ -575,23 +595,22 @@ impl Console {
                             self.toggle_popup(1);
                         }
                         bar_separator(ui);
-                        let drive = if self.has_drive() {
-                            let side = if self.st.drive_on_server == Some(true) { "Server" } else { "PC" };
-                            let d = bar_dropdown_button(
-                                ui,
-                                &format!("USB: {side}"),
-                                "USB drive: choose whether the KVM-Go's microSD card shows up on this PC or on the server. Eject it on this PC before you move it.",
-                                self.popup == 3,
-                                on,
-                            );
-                            if d.clicked() {
-                                self.toggle_popup(3);
+                        if self.has_drive() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("USB drive").font(caption()).color(muted()))
+                                .on_hover_text("The KVM-Go's microSD card shows up as a USB drive on one side at a time.");
+                            ui.add_space(6.0);
+                            let mut on_server = self.st.drive_on_server.unwrap_or(false);
+                            let tips = [
+                                "Use the USB drive on this PC. Eject it on the server first, so no files are lost.",
+                                "Move the USB drive to the server. Eject it on this PC first, or files may be lost.",
+                            ];
+                            if toggle_pair(ui, &mut on_server, &[(false, "This PC"), (true, "Server")], &tips, on) {
+                                self.set_drive(on_server);
                             }
+                            ui.add_space(2.0);
                             bar_separator(ui);
-                            Some(d)
-                        } else {
-                            None
-                        };
+                        }
                         let fit = self.zoom == Zoom::Fit;
                         let (g, name, tip) = if fit {
                             (Glyph::ActualSize, "Actual size", "Actual size (100%)")
@@ -614,9 +633,6 @@ impl Console {
                             self.toggle_popup(2);
                         }
                         self.boot_flyout(ctx, &boot);
-                        if let Some(d) = &drive {
-                            self.drive_menu(ctx, d);
-                        }
                         self.more_menu(ctx, &more);
                     });
                 });
@@ -711,33 +727,6 @@ impl Console {
                     this.start_boot_key(this.repeat_key);
                 }
                 this.popup = 0;
-            }
-        });
-    }
-
-    /// The USB drive menu: which side the KVM-Go's microSD card shows up on, with a check on
-    /// the current one.
-    fn drive_menu(&mut self, ctx: &egui::Context, button: &Response) {
-        let on = self.connected();
-        self.menu(ctx, 3, button, 260.0, |this, ui| {
-            let on_server = this.st.drive_on_server == Some(true);
-            let mut pick = None;
-            if menu_item(ui, None, "This PC", "", on, !on_server) {
-                pick = Some(false);
-            }
-            if menu_item(ui, None, "Server", "", on, on_server) {
-                pick = Some(true);
-            }
-            menu_separator(ui);
-            ui.add_space(4.0);
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 4.0)).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new("Eject the drive on this PC before you move it to the server.").font(caption()).color(muted())).wrap());
-            });
-            if let Some(v) = pick {
-                this.popup = 0;
-                if v != on_server {
-                    this.set_drive(v);
-                }
             }
         });
     }
