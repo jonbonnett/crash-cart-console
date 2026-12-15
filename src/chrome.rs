@@ -1237,17 +1237,6 @@ impl Console {
         if !self.st.km_okay {
             form_note(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
         }
-        if self.has_drive() {
-            form_separator(ui);
-            form_row(ui, "USB drive:", |ui| {
-                let mut on_server = self.st.drive_on_server.unwrap_or(false);
-                let dark = ui.visuals().dark_mode;
-                if segmented(ui, &mut on_server, &[(false, "This Mac"), (true, "Server")], dark) {
-                    self.set_drive(on_server);
-                }
-            });
-            form_note(ui, "The KVM-Go's microSD card shows up as a USB drive on one side at a time. Eject it on this Mac before you move it to the server.");
-        }
         form_separator(ui);
         self.usb_devices(ui);
         form_note(ui, "The KVM-Go shows as two devices: its video (345f:2132, or 345f:2109 on some models) and its keyboard and mouse (1a86:fe0c).");
