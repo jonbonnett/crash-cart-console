@@ -117,6 +117,10 @@ pub struct Console {
     prev_mods: [bool; 4],
     vmods: BTreeMap<u8, ModState>,
     scheduled: Vec<(Instant, Vec<u8>)>,
+    /// When the last key was let go: "everything is up" is said once more shortly after, in
+    /// case the first one was lost on the way (a server whose key-up never arrives keeps
+    /// repeating that key, e.g. racing down a boot menu).
+    confirm_up: std::cell::Cell<Option<(Instant, u8)>>,
     repeat: Option<(u8, Duration, Instant, String)>,
     repeat_key: usize,
     repeat_every: usize,
@@ -180,6 +184,8 @@ pub struct Console {
 
 const REPEAT_KEYS: [(&str, u8); 10] = [("F1", 0x3A), ("F2", 0x3B), ("F8", 0x41), ("F10", 0x43), ("F11", 0x44),
     ("F12", 0x45), ("Del", 0x4C), ("Esc", 0x29), ("Enter", 0x28), ("Space", 0x2C)];
+/// How long after the last key is let go that "all keys up" is sent a second time.
+const KEY_UP_AGAIN: Duration = Duration::from_millis(100);
 const REPEAT_EVERY: [(&str, u64); 4] = [("0.25 s", 250), ("0.5 s", 500), ("1 s", 1000), ("2 s", 2000)];
 
 impl Console {
@@ -219,6 +225,7 @@ impl Console {
             prev_mods: [false; 4],
             vmods: BTreeMap::new(),
             scheduled: Vec::new(),
+            confirm_up: std::cell::Cell::new(None),
             repeat: None,
             repeat_key: files::saved::<usize>("one_tap_key").filter(|i| *i < REPEAT_KEYS.len()).unwrap_or(0), // F1
             repeat_every: files::saved::<usize>("one_tap_every").filter(|i| *i < REPEAT_EVERY.len()).unwrap_or(2), // 1 s
@@ -304,6 +311,13 @@ impl Console {
         self.dongle.as_ref().map(|d| d.name).unwrap_or("dongle")
     }
     fn send(&self, m: Vec<u8>) {
+        if let [b'k', usage, _, down, all_up] = m[..] {
+            self.confirm_up.set(match (down, all_up) {
+                (0, 1) => Some((Instant::now() + KEY_UP_AGAIN, usage)),
+                (0, _) => self.confirm_up.get(),
+                _ => None,
+            });
+        }
         if let Some(d) = &self.dongle {
             d.send(m);
         }
@@ -809,6 +823,16 @@ impl Console {
         for (_, m) in due {
             self.send(m);
         }
+        if let Some((at, u)) = self.confirm_up.get() {
+            if at <= now {
+                self.confirm_up.set(None);
+                if self.held.is_empty() && self.vmods.is_empty() {
+                    if let Some(d) = &self.dongle {
+                        d.send(proto::key_msg(u, false, true));
+                    }
+                }
+            }
+        }
         if let Some((u, every, last, _)) = self.repeat.clone() {
             if now.duration_since(last) >= every {
                 if let Some(r) = &mut self.repeat {
@@ -1249,7 +1273,7 @@ impl eframe::App for Console {
         }
         // New video and replies wake the window themselves; this only keeps timers ticking
         // (scheduled key releases, held-back mouse moves, the dongle scan).
-        let busy = self.pending || !self.scheduled.is_empty() || self.repeat.is_some();
+        let busy = self.pending || !self.scheduled.is_empty() || self.repeat.is_some() || self.confirm_up.get().is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 8 } else { 100 }));
         crate::theme::follow(ctx);
         // Full screen can also be entered with the green window button or the Window menu.

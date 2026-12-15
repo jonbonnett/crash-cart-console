@@ -18,7 +18,7 @@ use crate::capture::{self, VideoState};
 use crate::proto::{self, Status, TileDecoder};
 use crate::usbdev::{DevEvent, Dongle, Kind, Waker};
 use std::io::{Read, Write};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -372,6 +372,11 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     // Mac may first ask the user for permission); problems come back as events.
     capture::start(found.video, decoder, video.clone(), dongle.paused.clone(), alive.clone(), etx.clone(), wake.clone());
 
+    // Keyboard reports the chip has taken (it answers each one); counted so a report it
+    // didn't take can be sent again. A lost key-up leaves the key held on the server, which
+    // then repeats it.
+    let key_acks = Arc::new(AtomicU32::new(0));
+
     // Replies from the chip.
     let reader = match &port {
         Some(p) => p.try_clone().ok(),
@@ -383,6 +388,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         let gone = gone.clone();
         let wake = wake.clone();
         let etx = etx.clone();
+        let key_acks = key_acks.clone();
         thread::spawn(move || {
             let mut parser = ch9329::Parser::default();
             let mut buf = [0u8; 256];
@@ -390,7 +396,9 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                 match r.read(&mut buf) {
                     Ok(n) => {
                         for (cmd, data) in parser.push(&buf[..n]) {
-                            if cmd == ch9329::GET_INFO | 0x80 {
+                            if cmd == ch9329::KEYBOARD | 0x80 && data.first() == Some(&0) {
+                                key_acks.fetch_add(1, Ordering::SeqCst);
+                            } else if cmd == ch9329::GET_INFO | 0x80 {
                                 let mut c = chip.lock().unwrap();
                                 let before = c.leds;
                                 read_info(&mut c, &data);
@@ -426,6 +434,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         thread::spawn(move || {
             let mut port = port;
             let mut keys = Keys::default();
+            let mut unanswered = 0u32;
             let mut last_info = Instant::now() - Duration::from_secs(10);
             let mut last_drive = Instant::now() - Duration::from_secs(10);
             while alive.load(Ordering::SeqCst) {
@@ -476,9 +485,28 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                 }
                 if let Some(p) = &mut port {
                     for f in frames {
-                        if let Err(e) = p.write_all(&f) {
-                            gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
-                            return;
+                        // Keyboard reports wait for the chip's answer, and go again if it
+                        // doesn't come (or it says the report was bad).
+                        let is_key = f.get(3) == Some(&ch9329::KEYBOARD);
+                        // A chip that never answers them isn't waited on.
+                        let wait = is_key && unanswered < 8 && chip.lock().unwrap().answered;
+                        let tries = if wait { KEY_TRIES } else { 1 };
+                        for t in 0..tries {
+                            let before = key_acks.load(Ordering::SeqCst);
+                            if let Err(e) = p.write_all(&f) {
+                                gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
+                                return;
+                            }
+                            if !wait {
+                                break;
+                            }
+                            if wait_for_ack(&key_acks, before) {
+                                unanswered = 0;
+                                break;
+                            }
+                            if t + 1 == tries {
+                                unanswered += 1;
+                            }
                         }
                     }
                 }
@@ -489,6 +517,21 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         });
     }
     Ok(dongle)
+}
+
+/// Sends of one keyboard report before giving up on the chip's answer.
+const KEY_TRIES: usize = 3;
+
+/// Waits briefly for the chip to answer a keyboard report (about 2 ms at 115200 baud, 25 ms at 9600).
+fn wait_for_ack(acks: &AtomicU32, before: u32) -> bool {
+    let until = Instant::now() + Duration::from_millis(40);
+    while Instant::now() < until {
+        if acks.load(Ordering::SeqCst) != before {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    false
 }
 
 /// The status the console expects from the dongle, made from what the picture and the chip
