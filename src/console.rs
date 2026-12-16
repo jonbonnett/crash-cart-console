@@ -121,6 +121,8 @@ pub struct Console {
     /// case the first one was lost on the way (a server whose key-up never arrives keeps
     /// repeating that key, e.g. racing down a boot menu).
     confirm_up: std::cell::Cell<Option<(Instant, u8)>>,
+    /// Openterface: when this computer's key repeat last tapped a held key.
+    last_repeat_tap: Instant,
     repeat: Option<(u8, Duration, Instant, String)>,
     repeat_key: usize,
     repeat_every: usize,
@@ -184,6 +186,10 @@ pub struct Console {
 
 const REPEAT_KEYS: [(&str, u8); 10] = [("F1", 0x3A), ("F2", 0x3B), ("F8", 0x41), ("F10", 0x43), ("F11", 0x44),
     ("F12", 0x45), ("Del", 0x4C), ("Esc", 0x29), ("Enter", 0x28), ("Space", 0x2C)];
+/// Openterface: the shortest time between two taps of a held key. Each tap holds the key down
+/// for a moment (openterface::TAP_HOLD), so repeats faster than that would pile up and carry on
+/// after the key is let go.
+const REPEAT_TAP_EVERY: Duration = Duration::from_millis(60);
 /// How long after the last key is let go that "all keys up" is sent a second time.
 const KEY_UP_AGAIN: Duration = Duration::from_millis(100);
 const REPEAT_EVERY: [(&str, u64); 4] = [("0.25 s", 250), ("0.5 s", 500), ("1 s", 1000), ("2 s", 2000)];
@@ -226,6 +232,7 @@ impl Console {
             vmods: BTreeMap::new(),
             scheduled: Vec::new(),
             confirm_up: std::cell::Cell::new(None),
+            last_repeat_tap: Instant::now(),
             repeat: None,
             repeat_key: files::saved::<usize>("one_tap_key").filter(|i| *i < REPEAT_KEYS.len()).unwrap_or(0), // F1
             repeat_every: files::saved::<usize>("one_tap_every").filter(|i| *i < REPEAT_EVERY.len()).unwrap_or(2), // 1 s
@@ -767,6 +774,14 @@ impl Console {
         let all_up = self.held.is_empty() && self.vmods.is_empty();
         self.send(proto::key_msg(usage, down, all_up));
     }
+    /// Openterface: this computer repeated a held key; tap it again on the server (no more
+    /// often than the taps can go out). Other adapters' servers repeat held keys themselves.
+    fn repeat_tap(&mut self, usage: u8) {
+        if self.openterface() && !proto::is_modifier(usage) && self.last_repeat_tap.elapsed() >= REPEAT_TAP_EVERY {
+            self.last_repeat_tap = Instant::now();
+            self.send(proto::key_msg(usage, true, false));
+        }
+    }
     /// Press keys in order, release them in reverse 50 ms later.
     fn press_sequence(&mut self, seq: &[u8]) {
         for &u in seq {
@@ -867,7 +882,7 @@ impl Console {
                 // A key the hook should have caught reached the window instead: Windows has
                 // taken the hook away. Put it back, and send these keys the ordinary way below,
                 // so typing carries on.
-                let missed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. })));
+                let missed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { repeat: false, .. })));
                 if !missed || !self.kb_focus {
                     // The hook swallows keys before the window sees them; drop anything else so
                     // it can't trigger the app's shortcuts. Keep the modifiers in step, so the
@@ -922,8 +937,8 @@ impl Console {
                     // The server repeats held keys itself, except through an Openterface,
                     // which taps keys instead of holding them: there this computer's repeat
                     // carries on tapping.
-                    if self.openterface() && self.held.contains(&u) {
-                        self.send(proto::key_msg(u, true, false));
+                    if self.held.contains(&u) {
+                        self.repeat_tap(u);
                     }
                     continue;
                 }
@@ -948,8 +963,8 @@ impl Console {
                 // taps keys instead of holding them, so there the repeats carry on tapping).
                 if !self.held.contains(&u) {
                     self.key(u, true);
-                } else if self.openterface() && !proto::is_modifier(u) {
-                    self.send(proto::key_msg(u, true, false));
+                } else {
+                    self.repeat_tap(u);
                 }
             } else if self.held.contains(&u) {
                 self.key(u, false);
