@@ -43,8 +43,7 @@ cart needed.
 
 ## Requirements
 
-- macOS 11 or later (Apple silicon or Intel), or Windows 10 or 11 (x64; Windows 11 on Arm runs
-  it too).
+- macOS 11 or later (Apple silicon or Intel), or Windows 10 or 11 (x64).
 - A USB crash cart adapter that shows up as `152a:8460`.
 - The adapter's support files, which come with the vendor's own app and are **not included
   here**:
@@ -60,8 +59,7 @@ cart needed.
   Settings → Advanced → Install driver, or do it by hand: in Device Manager, right-click the
   adapter ("Analog VGA with USB/PS2 Adapter" under "Digital Crash Carts" while the vendor's
   driver is on it; hardware ID `VID_152A&PID_8460`) → Update driver → Browse my
-  computer → Let me pick → Have Disk → `C:\Windows\INF\winusb.inf` → WinUsb Device. This works on Windows
-  on Arm too, where [Zadig](https://zadig.akeo.ie) can't install drivers; on x64 Zadig also
+  computer → Let me pick → Have Disk → `C:\Windows\INF\winusb.inf` → WinUsb Device. [Zadig](https://zadig.akeo.ie) also
   works (Options → List All Devices, `152A 8460`, WinUSB, Replace Driver). The vendor's own
   Windows app may not work with the adapter afterwards. Full steps are in
   `packaging/windows/README.txt`.
