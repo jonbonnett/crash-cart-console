@@ -1146,9 +1146,7 @@ impl Console {
     fn snapshot(&mut self) {
         let (w, h) = self.active;
         let data = self.decoder.lock().unwrap().crop(w, h);
-        let dir = files::snapshot_dir();
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let path = dir.join(format!("snapshot-{t}.png"));
+        let path = files::snapshot_path();
         let res = crate::write_png(&path, w as u32, h as u32, &data);
         self.message = match res {
             Ok(()) => format!("Saved {}", path.display()),
