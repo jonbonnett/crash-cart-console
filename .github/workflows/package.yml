@@ -1,7 +1,7 @@
 # Builds the downloads automatically: push a tag such as v2.1.0 (or run it from the Actions
 # tab), then download the zips from the run's "Artifacts".
 #   mac:     the Mac app (universal), zipped
-#   windows: the portable Windows app (one .exe, nothing to install), zipped
+#   windows: the portable Windows app for x64 PCs (one .exe, nothing to install), zipped
 name: package
 on:
   workflow_dispatch:
@@ -22,11 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with: { targets: "x86_64-pc-windows-msvc,aarch64-pc-windows-msvc" }
+        with: { targets: "x86_64-pc-windows-msvc" }
       - run: cargo test --target x86_64-pc-windows-msvc
-      - run: pwsh -File packaging/windows/build-windows.ps1 -Arch x64
-      - run: pwsh -File packaging/windows/build-windows.ps1 -Arch arm64
+      - run: pwsh -File packaging/windows/build-windows.ps1
       - uses: actions/upload-artifact@v7
         with: { name: CrashCartConsole-windows-x64, path: dist/windows/x64/*.zip }
-      - uses: actions/upload-artifact@v7
-        with: { name: CrashCartConsole-windows-arm64, path: dist/windows/arm64/*.zip }

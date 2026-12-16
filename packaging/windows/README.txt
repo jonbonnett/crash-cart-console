@@ -2,8 +2,8 @@ Crash Cart Console for Windows
 ==============================
 
 A portable app: there's nothing to install. Keep "Crash Cart Console.exe" anywhere, even
-on a USB stick, and double-click it. Windows 10 or 11. Use the arm64 download on Windows on Arm PCs (Snapdragon, Surface Pro X
-and similar) and the x64 one everywhere else.
+on a USB stick, and double-click it. Windows 10 or 11 on an
+x64 (Intel or AMD) PC.
 
 The first time you open it, Windows SmartScreen may say it "protected your PC", because the
 app isn't signed. Select "More info", then "Run anyway".
@@ -31,8 +31,7 @@ app isn't signed. Select "More info", then "Run anyway".
    - Unplug and replug the dongle.
    If WinUsb Device isn't offered: right-click the dongle > Uninstall device, tick "Attempt
    to remove the driver for this device", replug it, and repeat the steps above.
-   This works on every Windows 10/11 PC, including Windows on Arm, where Zadig can't install
-   drivers. On x64 PCs Zadig (https://zadig.akeo.ie) also works: Options > List All Devices,
+   Zadig (https://zadig.akeo.ie) also works: Options > List All Devices,
    pick 152A 8460, WinUSB, Replace Driver.
    The vendor's own Windows app may not work with the dongle after this. To go back, open
    the dongle in Device Manager and choose Uninstall device, then replug it.
