@@ -166,6 +166,21 @@ pub fn snapshot_dir() -> PathBuf {
     home.map(|h| h.join(sub)).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// A new snapshot file named with the local date and time, the way the Mac names screenshots:
+/// "Snapshot 2026-12-16 at 14.45.12.png". Dots stand in for colons, which Windows doesn't allow
+/// in file names. A second snapshot in the same second gets " (2)", " (3)" and so on.
+pub fn snapshot_path() -> PathBuf {
+    let dir = snapshot_dir();
+    let stamp = chrono::Local::now().format("%Y-%m-%d at %H.%M.%S");
+    let mut path = dir.join(format!("Snapshot {stamp}.png"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("Snapshot {stamp} ({n}).png"));
+        n += 1;
+    }
+    path
+}
+
 /// Use this folder from now on. Returns false when it doesn't hold the picture engine file.
 pub fn choose_data_dir(dir: &Path) -> bool {
     if !has_fpga(dir) {
