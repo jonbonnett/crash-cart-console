@@ -215,10 +215,16 @@ impl Keys {
     }
 }
 
-/// How long a tapped key stays down on the server: long enough for the server to read the
-/// report once (it asks the chip every few milliseconds), short enough that it doesn't read
-/// it again and again.
-const TAP_HOLD: Duration = Duration::from_millis(12);
+/// How long a tapped key stays down on the server. Long enough that the server surely sees it:
+/// a PC's setup screen (UEFI) can be slow to read the keyboard, and a tap it never saw is a
+/// lost key (12 ms was too short: arrows did nothing in a ThinkPad's setup screen). Still far
+/// shorter than the quarter second or more a server waits before it repeats a held key itself.
+const TAP_HOLD: Duration = Duration::from_millis(40);
+
+/// How long `bytes` take to go down the serial line at `baud` (start and stop bits included).
+fn wire_time(bytes: usize, baud: u32) -> Duration {
+    Duration::from_micros(bytes as u64 * 10 * 1_000_000 / baud.max(1) as u64)
+}
 
 /// Wheel steps: the app counts 120 per notch, scrolling up negative; the chip wants notches,
 /// up positive.
@@ -352,12 +358,14 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     // Keyboard and mouse chip.
     let chip = Arc::new(Mutex::new(ChipInfo::default()));
     let mut port = None;
+    let mut port_baud = BAUD;
     let chip_note = match found.hid.and_then(find_port) {
         Some(name) => match open_port(&name) {
             Ok((p, info, baud)) => {
                 let quiet = if info.answered { "" } else { " (not answering yet)" };
                 *chip.lock().unwrap() = info;
                 port = Some(p);
+                port_baud = baud;
                 format!("keyboard and mouse on {name} at {baud} baud{quiet}")
             }
             Err(e) => format!("couldn't open the keyboard and mouse port {name}: {e}"),
@@ -495,12 +503,21 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                 }
                 if let Some(p) = &mut port {
                     let mut after_key = false;
+                    // When the last keyboard report reached the chip (or will have, if it
+                    // wasn't waited on: it may still be on its way down the line).
+                    let mut key_at = Instant::now();
                     for f in frames {
                         // Keyboard reports wait for the chip's answer, and go again if it
                         // doesn't come (or it says the report was bad).
                         let is_key = f.get(3) == Some(&ch9329::KEYBOARD);
                         if is_key && after_key {
-                            thread::sleep(TAP_HOLD); // the second half of a tap
+                            // The second half of a tap: the key stays down TAP_HOLD from when
+                            // the chip had it.
+                            let until = key_at + TAP_HOLD;
+                            let now = Instant::now();
+                            if until > now {
+                                thread::sleep(until - now);
+                            }
                         }
                         after_key = is_key;
                         // A chip that never answers them isn't waited on.
@@ -513,12 +530,15 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                                 return;
                             }
                             if !wait {
+                                key_at = Instant::now() + wire_time(f.len(), port_baud);
                                 break;
                             }
                             if wait_for_ack(&key_acks, before) {
+                                key_at = Instant::now();
                                 unanswered = 0;
                                 break;
                             }
+                            key_at = Instant::now();
                             if t + 1 == tries {
                                 unanswered += 1;
                             }
