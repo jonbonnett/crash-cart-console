@@ -4,18 +4,21 @@
 //! the remote PC. (Ctrl+Alt+Del always stays with Windows; the toolbar has a button for it.)
 //!
 //! A low-level keyboard hook sees each key before Windows does. It runs on a thread of its own
-//! and hands the keys over as USB key codes.
+//! and hands the keys over as USB key codes. A second thread sends them on to the adapter at
+//! once (`keyflow` decides what to send), without waiting for the window's next frame.
 //!
 //! Windows takes the hook away, without saying so, when it is slow to answer (longer than
 //! LowLevelHooksTimeout, a fraction of a second). Then the keys stop coming. So the hook does as
-//! little as it can: it never waits on a lock or on the window. A second thread passes the keys
-//! on and wakes the window. And the window puts the hook back (`rearm`) each time the server
-//! takes the keyboard, and whenever a key reaches the window that the hook should have caught.
+//! little as it can: it never waits on a lock or on the window. And the window puts the hook
+//! back (`rearm`) each time the server takes the keyboard, and whenever a key reaches the
+//! window that the hook should have caught.
 
+use crate::keyflow::HookedKeys;
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
@@ -33,8 +36,12 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 /// From the hook to the thread that passes keys on: (USB key code, pressed). Sending never waits.
 static TX: OnceLock<Sender<(u8, bool)>> = OnceLock::new();
-/// Keys caught since the window last took them.
-static KEYS: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+/// Where caught keys go: the adapter's message queue, and what the hook has pressed there.
+static OUT: Mutex<Option<(Sender<Vec<u8>>, HookedKeys)>> = Mutex::new(None);
+/// The window holds keys of its own on the server (the on-screen keyboard's).
+static OTHERS_DOWN: AtomicBool = AtomicBool::new(false);
+/// Ctrl+Alt+Shift was pressed: the window should take the keyboard back.
+static RELEASED: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 /// The message that asks the hook's thread to put a fresh hook in place.
@@ -47,17 +54,37 @@ pub fn start(ctx: &egui::Context) {
     }
     let (tx, rx) = channel::<(u8, bool)>();
     let _ = TX.set(tx);
-    // Waiting on the lock and waking the window happen here, never in the hook.
+    // Taking locks, sending and waking the window happen here, never in the hook.
     let ctx = ctx.clone();
     std::thread::Builder::new()
         .name("keyboard keys".into())
-        .spawn(move || {
-            while let Ok(k) = rx.recv() {
-                KEYS.lock().unwrap().push(k);
-                while let Ok(k) = rx.try_recv() {
-                    KEYS.lock().unwrap().push(k);
-                }
+        .spawn(move || loop {
+            let wait = OUT.lock().unwrap().as_ref().and_then(|o| o.1.next_due());
+            let wait = wait.map_or(Duration::from_secs(1), |t| t.saturating_duration_since(Instant::now()));
+            let key = match rx.recv_timeout(wait) {
+                Ok(k) => Some(k),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let others = OTHERS_DOWN.load(Ordering::SeqCst);
+            let now = Instant::now();
+            let mut out = OUT.lock().unwrap();
+            // Keys that come while nothing is connected are dropped: the hook already kept
+            // them from Windows.
+            let Some((tx, keys)) = out.as_mut() else { continue };
+            if let Some(m) = keys.due(others, now) {
+                let _ = tx.send(m);
+            }
+            let Some((u, down)) = key else { continue };
+            let o = keys.key(u, down, others, now);
+            if o.released {
+                // Stop catching keys first, then let go of them on the server.
+                ACTIVE.store(false, Ordering::SeqCst);
+                RELEASED.store(true, Ordering::SeqCst);
                 ctx.request_repaint();
+            }
+            for m in o.send {
+                let _ = tx.send(m);
             }
         })
         .ok();
@@ -104,9 +131,32 @@ pub fn set_active(on: bool) {
     ACTIVE.store(on, Ordering::SeqCst);
 }
 
-/// The keys caught since the last call.
-pub fn take() -> Vec<(u8, bool)> {
-    std::mem::take(&mut *KEYS.lock().unwrap())
+/// Where caught keys go: the adapter's message queue, and whether it's an Openterface (which
+/// taps keys). `None` when the server doesn't have the keyboard. Either way, keys the hook
+/// still holds on the old adapter are let go first.
+pub fn connect(to: Option<(Sender<Vec<u8>>, bool)>) {
+    let mut out = OUT.lock().unwrap();
+    if let Some((tx, keys)) = out.as_mut() {
+        for m in keys.release_all(OTHERS_DOWN.load(Ordering::SeqCst), Instant::now()) {
+            let _ = tx.send(m);
+        }
+    }
+    *out = to.map(|(tx, openterface)| (tx, HookedKeys::new(openterface)));
+}
+
+/// Whether the window holds keys of its own on the server.
+pub fn set_others_down(on: bool) {
+    OTHERS_DOWN.store(on, Ordering::SeqCst);
+}
+
+/// Whether the hook holds any keys down on the server.
+pub fn holding() -> bool {
+    OUT.lock().unwrap().as_ref().is_some_and(|o| o.1.holding())
+}
+
+/// Whether Ctrl+Alt+Shift was pressed since the last call.
+pub fn take_released() -> bool {
+    RELEASED.swap(false, Ordering::SeqCst)
 }
 
 /// Whether the window in front belongs to this app.
@@ -120,11 +170,21 @@ unsafe fn ours_in_front() -> bool {
     pid == GetCurrentProcessId()
 }
 
+/// Tests: take keys typed by the test itself (SendInput), with no window of ours in front.
+#[cfg(test)]
+static TESTING: AtomicBool = AtomicBool::new(false);
+fn testing() -> bool {
+    #[cfg(test)]
+    return TESTING.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    false
+}
+
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) && ours_in_front() {
+    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) && (testing() || ours_in_front()) {
         let k = &*(lparam as *const KBDLLHOOKSTRUCT);
         // Keys typed by other programs (on-screen keyboards, automation) are left alone.
-        if k.flags & LLKHF_INJECTED == 0 {
+        if k.flags & LLKHF_INJECTED == 0 || testing() {
             let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             match usage_for(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED != 0) {
                 Some(Some(u)) => {
@@ -314,4 +374,169 @@ mod tests {
         assert_eq!(usage_for(0xA0, 0x2A, false), Some(Some(0xE1))); // left Shift
         assert_eq!(usage_for(0xA0, 0x2A, true), Some(None)); // the made-up Shift
     }
+
+    #[test]
+    fn laptop_arrows_and_the_keys_around_them() {
+        // Arrows, the block above them and their keypad twins (a ThinkPad has no keypad, but
+        // its arrows and Home/End/PgUp/PgDn come as the same extended keys).
+        let cases = [
+            (0x26, 0x48, true, 0x52), // Up
+            (0x28, 0x50, true, 0x51), // Down
+            (0x25, 0x4B, true, 0x50), // Left
+            (0x27, 0x4D, true, 0x4F), // Right
+            (0x24, 0x47, true, 0x4A), // Home
+            (0x23, 0x4F, true, 0x4D), // End
+            (0x21, 0x49, true, 0x4B), // Page Up
+            (0x22, 0x51, true, 0x4E), // Page Down
+            (0x2D, 0x52, true, 0x49), // Insert
+            (0x2E, 0x53, true, 0x4C), // Delete
+            (0x0D, 0x1C, false, 0x28), // Enter
+            (0x0D, 0x1C, true, 0x58), // keypad Enter
+            (0x1B, 0x01, false, 0x29), // Esc
+            (0x7A, 0x57, false, 0x44), // F11
+            (0x7B, 0x58, false, 0x45), // F12
+            (0x70, 0x3B, false, 0x3A), // F1
+            (0x77, 0x42, false, 0x41), // F8
+            (0x79, 0x44, false, 0x43), // F10
+            (0x20, 0x39, false, 0x2C), // Space
+        ];
+        for (vk, scan, ext, want) in cases {
+            assert_eq!(usage_for(vk, scan, ext), Some(Some(want)), "vk {vk:#x} scan {scan:#x}");
+        }
+    }
+
+    #[test]
+    fn arrows_with_num_lock_on_send_no_extra_shift() {
+        // With Num Lock on, Windows wraps an arrow in a made-up Shift (flagged extended):
+        // only the arrow itself may reach the server.
+        let seq = [(0xA0, 0x2A, true), (0x28, 0x50, true), (0xA0, 0x2A, true)];
+        let sent: Vec<_> = seq.iter().filter_map(|&(vk, sc, ext)| usage_for(vk, sc, ext).flatten()).collect();
+        assert_eq!(sent, vec![0x51]);
+    }
+
+    #[test]
+    fn a_key_with_no_scan_code_is_worked_out_from_its_virtual_key() {
+        // Some keyboard drivers and remapping tools give no scan code.
+        #[cfg(windows)]
+        assert_eq!(usage_for(0x41, 0, false), Some(Some(0x04))); // A
+        // Media keys have no USB key code here and stay with Windows.
+        assert_eq!(usage_for_scan(0x22, true), None);
+    }
+
+    #[test]
+    fn every_letter_and_digit_has_its_own_code() {
+        let mut seen = std::collections::BTreeSet::new();
+        for scan in (0x02..=0x0B).chain(0x10..=0x19).chain(0x1E..=0x26).chain(0x2C..=0x32) {
+            let u = usage_for_scan(scan, false).unwrap();
+            assert!(seen.insert(u), "scan {scan:#x} gives {u:#x} twice");
+        }
+        assert_eq!(seen.len(), 36);
+    }
+
+    /// The real hook on a real Windows desktop: keys typed with SendInput are caught, turned
+    /// into USB key codes, kept from Windows, and still caught after the hook is put back.
+    #[cfg(windows)]
+    #[test]
+    fn the_hook_catches_keys_on_a_real_desktop() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        };
+
+        fn press(vk: u16, scan: u16, extended: bool) -> u32 {
+            let mut inputs = [false, true].map(|up| {
+                let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                if up {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+                }
+            });
+            unsafe { SendInput(2, inputs.as_mut_ptr(), std::mem::size_of::<INPUT>() as i32) }
+        }
+        fn key(vk: u16, scan: u16, up: bool) {
+            let mut i = [INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } },
+            }];
+            unsafe { SendInput(1, i.as_mut_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        }
+        // What reached the stand-in adapter: (USB key code, pressed, all keys up).
+        let (tx, rx) = channel::<Vec<u8>>();
+        let caught = |want: usize| -> Vec<(u8, bool, bool)> {
+            let until = Instant::now() + Duration::from_secs(2);
+            let mut got = Vec::new();
+            while got.len() < want && Instant::now() < until {
+                if let Ok(m) = rx.recv_timeout(Duration::from_millis(20)) {
+                    got.push((m[1], m[3] != 0, m[4] != 0));
+                }
+            }
+            got
+        };
+
+        TESTING.store(true, Ordering::SeqCst);
+        start(&egui::Context::default());
+        let until = Instant::now() + Duration::from_secs(2);
+        while !running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(running(), "the hook didn't go in");
+        connect(Some((tx.clone(), false)));
+        set_active(true);
+
+        // A key reaches the adapter straight from the hook, with no window drawing frames.
+        let typed = Instant::now();
+        assert_eq!(press(0x28, 0x50, true), 2, "SendInput found no desktop to type on");
+        assert_eq!(caught(2), vec![(0x51, true, false), (0x51, false, true)], "Down arrow");
+        let took = typed.elapsed();
+        eprintln!("Down arrow pressed and let go reached the adapter in {took:?}");
+        assert!(took < Duration::from_millis(100), "took {took:?}");
+        // "All keys up" is said once more, 100 ms later.
+        assert_eq!(caught(1), vec![(0x51, false, true)], "all up again");
+        press(0x41, 0x1E, false);
+        assert_eq!(caught(2), vec![(0x04, true, false), (0x04, false, true)], "A");
+        assert_eq!(caught(1), vec![(0x04, false, true)], "all up again");
+
+        // Put the hook back, as the app does when the server takes the keyboard again.
+        rearm();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(running());
+        press(0x26, 0x48, true);
+        assert_eq!(caught(2), vec![(0x52, true, false), (0x52, false, true)], "Up arrow after rearm");
+        let _ = caught(1);
+
+        // A key still down when the server stops having the keyboard is let go.
+        key(0x10, 0x2A, false); // Shift down
+        assert_eq!(caught(1), vec![(0xE1, true, false)]);
+        assert!(holding());
+        set_active(false);
+        connect(None);
+        assert_eq!(caught(1), vec![(0xE1, false, true)], "Shift let go");
+        key(0x10, 0x2A, true); // to Windows now
+
+        // Ctrl+Alt+Shift gives the keyboard back.
+        connect(Some((tx.clone(), false)));
+        set_active(true);
+        key(0xA2, 0x1D, false);
+        key(0xA4, 0x38, false);
+        key(0xA0, 0x2A, false);
+        let got = caught(6);
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert!(got[3..].iter().all(|k| !k.1));
+        assert!(take_released());
+        for (vk, sc) in [(0xA0, 0x2A), (0xA4, 0x38), (0xA2, 0x1D)] {
+            key(vk, sc, true); // the hook let go of the keyboard: these go to Windows
+        }
+
+        // Inactive: keys stay with Windows.
+        press(0x10, 0x2A, false);
+        std::thread::sleep(Duration::from_millis(200));
+        // (Only the second "all keys up" from Ctrl+Alt+Shift may still come.)
+        assert!(rx.try_iter().all(|m| m[3] == 0 && m[4] != 0));
+        connect(None);
+        TESTING.store(false, Ordering::SeqCst);
+    }
+
 }

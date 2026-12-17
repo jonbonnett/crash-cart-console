@@ -186,12 +186,7 @@ pub struct Console {
 
 const REPEAT_KEYS: [(&str, u8); 10] = [("F1", 0x3A), ("F2", 0x3B), ("F8", 0x41), ("F10", 0x43), ("F11", 0x44),
     ("F12", 0x45), ("Del", 0x4C), ("Esc", 0x29), ("Enter", 0x28), ("Space", 0x2C)];
-/// Openterface: the shortest time between two taps of a held key. Each tap holds the key down
-/// for a moment (openterface::TAP_HOLD), so repeats faster than that would pile up and carry on
-/// after the key is let go.
-const REPEAT_TAP_EVERY: Duration = Duration::from_millis(60);
-/// How long after the last key is let go that "all keys up" is sent a second time.
-const KEY_UP_AGAIN: Duration = Duration::from_millis(100);
+use crate::keyflow::{KEY_UP_AGAIN, REPEAT_TAP_EVERY};
 const REPEAT_EVERY: [(&str, u64); 4] = [("0.25 s", 250), ("0.5 s", 500), ("1 s", 1000), ("2 s", 2000)];
 
 impl Console {
@@ -765,13 +760,22 @@ impl Console {
     }
 
     // ------------------------------------------------------------ keyboard
+    /// Nothing is held down on the server any more (by the window, the on-screen keyboard, or
+    /// on Windows the keyboard hook).
+    fn all_up(&self) -> bool {
+        #[cfg(windows)]
+        if crate::winkeys::holding() {
+            return false;
+        }
+        self.held.is_empty() && self.vmods.is_empty()
+    }
     fn key(&mut self, usage: u8, down: bool) {
         if down {
             self.held.insert(usage);
         } else {
             self.held.remove(&usage);
         }
-        let all_up = self.held.is_empty() && self.vmods.is_empty();
+        let all_up = self.all_up();
         self.send(proto::key_msg(usage, down, all_up));
     }
     /// Openterface: this computer repeated a held key; tap it again on the server (no more
@@ -792,7 +796,7 @@ impl Console {
         for (i, &u) in seq.iter().rev().enumerate() {
             let last = i == seq.len() - 1;
             self.held.remove(&u);
-            let all_up = last && self.held.is_empty() && self.vmods.is_empty();
+            let all_up = last && self.all_up();
             self.scheduled.push((at, proto::key_msg(u, false, all_up)));
         }
     }
@@ -808,7 +812,7 @@ impl Console {
                 }
                 Some(ModState::Held) => {
                     self.vmods.remove(&u);
-                    let all_up = self.held.is_empty() && self.vmods.is_empty();
+                    let all_up = self.all_up();
                     self.send(proto::key_msg(u, false, all_up));
                 }
             }
@@ -819,7 +823,7 @@ impl Console {
         let at = Instant::now() + Duration::from_millis(55);
         for m in once.iter().rev() {
             self.vmods.remove(m);
-            let all_up = self.held.is_empty() && self.vmods.is_empty();
+            let all_up = self.all_up();
             self.scheduled.push((at, proto::key_msg(*m, false, all_up)));
         }
     }
@@ -841,7 +845,7 @@ impl Console {
         if let Some((at, u)) = self.confirm_up.get() {
             if at <= now {
                 self.confirm_up.set(None);
-                if self.held.is_empty() && self.vmods.is_empty() {
+                if self.all_up() {
                     if let Some(d) = &self.dongle {
                         d.send(proto::key_msg(u, false, true));
                     }
@@ -855,7 +859,7 @@ impl Console {
                 }
                 if self.connected() {
                     self.send(proto::key_msg(u, true, false));
-                    let all_up = self.held.is_empty() && self.vmods.is_empty();
+                    let all_up = self.all_up();
                     self.scheduled.push((now + Duration::from_millis(50), proto::key_msg(u, false, all_up)));
                 }
             }
@@ -870,15 +874,32 @@ impl Console {
             // key, Alt+Tab and the like reach the server instead of this PC.
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
             let want = self.kb_focus && self.connected() && focused;
-            crate::winkeys::set_active(want);
+            crate::winkeys::set_others_down(!self.held.is_empty() || !self.vmods.is_empty());
             if want && !self.hooked {
+                // Caught keys go straight to the adapter, not through this window's frames.
+                if let Some(d) = &self.dongle {
+                    crate::winkeys::connect(Some((d.sender(), self.openterface())));
+                }
                 // Windows can take the hook away while the window is in the background (or the
                 // PC sleeps or locks): start each turn at the keyboard with a fresh one.
                 crate::winkeys::rearm();
             }
+            crate::winkeys::set_active(want);
+            if !want && self.hooked {
+                crate::winkeys::connect(None);
+            }
             self.hooked = want;
+            if crate::winkeys::take_released() {
+                // Ctrl+Alt+Shift: the hook already let go of its keys and of the keyboard.
+                crate::winkeys::connect(None);
+                self.hooked = false;
+                self.release_all();
+                self.kb_focus = false;
+                self.unlock(ctx);
+                self.message = "Released the mouse and keyboard.".into();
+                return;
+            }
             if want && crate::winkeys::running() {
-                self.take_hooked_keys(ctx);
                 // A key the hook should have caught reached the window instead: Windows has
                 // taken the hook away. Put it back, and send these keys the ordinary way below,
                 // so typing carries on.
@@ -950,33 +971,6 @@ impl Console {
                     // e.g. Cmd+C/V/X: the press became a copy/paste event, only the release came.
                     self.press_sequence(&[u]);
                 }
-            }
-        }
-    }
-
-    /// Windows: the keys the hook caught since last time, sent on to the server.
-    #[cfg(windows)]
-    fn take_hooked_keys(&mut self, ctx: &egui::Context) {
-        for (u, down) in crate::winkeys::take() {
-            if down {
-                // Held keys repeat on this PC; the server repeats them itself (an Openterface
-                // taps keys instead of holding them, so there the repeats carry on tapping).
-                if !self.held.contains(&u) {
-                    self.key(u, true);
-                } else {
-                    self.repeat_tap(u);
-                }
-            } else if self.held.contains(&u) {
-                self.key(u, false);
-            }
-            if [proto::LCTRL, proto::LALT, proto::LSHIFT].iter().all(|m| self.held.contains(m)) {
-                crate::winkeys::set_active(false);
-                let _ = crate::winkeys::take();
-                self.release_all();
-                self.kb_focus = false;
-                self.unlock(ctx);
-                self.message = "Released the mouse and keyboard.".into();
-                return;
             }
         }
     }
@@ -1378,3 +1372,57 @@ impl eframe::App for Console {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    const DOWN_ARROW: u8 = 0x51;
+
+    /// A console connected to a stand-in adapter; returns what the console sends it.
+    fn console(kind: usbdev::Kind) -> (Console, Receiver<Vec<u8>>) {
+        let mut c = Console::new(None, None, None);
+        let (d, rx, _etx, _alive) = Dongle::other(kind, "test");
+        c.dongle = Some(d);
+        c.kb_focus = true;
+        (c, rx)
+    }
+
+    /// The key messages sent so far: (USB key code, pressed, all keys up).
+    fn keys_sent(rx: &Receiver<Vec<u8>>) -> Vec<(u8, bool, bool)> {
+        rx.try_iter().filter_map(|m| match m[..] {
+            [b'k', u, _, down, all_up] => Some((u, down != 0, all_up != 0)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_window_key_press_and_release_reach_the_server() {
+        let (mut c, rx) = console(usbdev::Kind::StarTech);
+        c.key(DOWN_ARROW, true);
+        c.key(DOWN_ARROW, false);
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, true, false), (DOWN_ARROW, false, true)]);
+    }
+
+    #[test]
+    fn kvm_go_window_repeats_are_tapped_no_faster_than_the_taps_go_out() {
+        let (mut c, rx) = console(usbdev::Kind::Openterface);
+        c.key(DOWN_ARROW, true);
+        c.last_repeat_tap = Instant::now() - REPEAT_TAP_EVERY;
+        c.repeat_tap(DOWN_ARROW);
+        c.repeat_tap(DOWN_ARROW);
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, true, false), (DOWN_ARROW, true, false)]);
+    }
+
+    #[test]
+    fn everything_up_is_said_again_shortly_after() {
+        let (mut c, rx) = console(usbdev::Kind::Openterface);
+        c.key(DOWN_ARROW, true);
+        c.key(DOWN_ARROW, false);
+        let _ = keys_sent(&rx);
+        std::thread::sleep(KEY_UP_AGAIN + Duration::from_millis(5));
+        c.run_scheduled();
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, false, true)]);
+    }
+}

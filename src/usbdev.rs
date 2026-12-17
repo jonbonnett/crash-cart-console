@@ -473,6 +473,11 @@ impl Dongle {
     pub fn send(&self, msg: Vec<u8>) {
         let _ = self.tx.send(msg);
     }
+    /// The queue `send` puts messages on, for a thread of its own (the Windows keyboard hook).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn sender(&self) -> Sender<Vec<u8>> {
+        self.tx.clone()
+    }
     pub fn close(&self) {
         self.alive.store(false, Ordering::SeqCst);
     }
