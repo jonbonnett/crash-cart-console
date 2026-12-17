@@ -17,6 +17,9 @@
 mod capture;
 mod console;
 mod files;
+// The Windows keyboard hook's key handling (tested everywhere, used on Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod keyflow;
 mod macmenu;
 mod native;
 mod ocr;
