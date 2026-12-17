@@ -502,47 +502,10 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     _ => {} // the dongle's FPGA, firmware, phase and so on: nothing to do here
                 }
                 if let Some(p) = &mut port {
-                    let mut after_key = false;
-                    // When the last keyboard report reached the chip (or will have, if it
-                    // wasn't waited on: it may still be on its way down the line).
-                    let mut key_at = Instant::now();
-                    for f in frames {
-                        // Keyboard reports wait for the chip's answer, and go again if it
-                        // doesn't come (or it says the report was bad).
-                        let is_key = f.get(3) == Some(&ch9329::KEYBOARD);
-                        if is_key && after_key {
-                            // The second half of a tap: the key stays down TAP_HOLD from when
-                            // the chip had it.
-                            let until = key_at + TAP_HOLD;
-                            let now = Instant::now();
-                            if until > now {
-                                thread::sleep(until - now);
-                            }
-                        }
-                        after_key = is_key;
-                        // A chip that never answers them isn't waited on.
-                        let wait = is_key && unanswered < 8 && chip.lock().unwrap().answered;
-                        let tries = if wait { KEY_TRIES } else { 1 };
-                        for t in 0..tries {
-                            let before = key_acks.load(Ordering::SeqCst);
-                            if let Err(e) = p.write_all(&f) {
-                                gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
-                                return;
-                            }
-                            if !wait {
-                                key_at = Instant::now() + wire_time(f.len(), port_baud);
-                                break;
-                            }
-                            if wait_for_ack(&key_acks, before) {
-                                key_at = Instant::now();
-                                unanswered = 0;
-                                break;
-                            }
-                            key_at = Instant::now();
-                            if t + 1 == tries {
-                                unanswered += 1;
-                            }
-                        }
+                    let answered = chip.lock().unwrap().answered;
+                    if let Err(e) = write_frames(p, frames, &key_acks, answered, &mut unanswered, port_baud) {
+                        gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
+                        return;
                     }
                 }
             }
@@ -556,6 +519,56 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
 
 /// Sends of one keyboard report before giving up on the chip's answer.
 const KEY_TRIES: usize = 3;
+
+/// Writes the chip's frames in order. Keyboard reports wait for the chip's answer (`acks`
+/// counts them) and go again if it doesn't come; a chip that never answers (`answered` false,
+/// or `unanswered` reports in a row) isn't waited on. The second of two keyboard reports in a
+/// row (a tap's release) goes `TAP_HOLD` after the chip had the first.
+fn write_frames<W: Write + ?Sized>(
+    p: &mut W,
+    frames: Vec<Vec<u8>>,
+    acks: &AtomicU32,
+    answered: bool,
+    unanswered: &mut u32,
+    baud: u32,
+) -> std::io::Result<()> {
+    let mut after_key = false;
+    // When the last keyboard report reached the chip (or will have, if it wasn't waited on:
+    // it may still be on its way down the line).
+    let mut key_at = Instant::now();
+    for f in frames {
+        let is_key = f.get(3) == Some(&ch9329::KEYBOARD);
+        if is_key && after_key {
+            // The second half of a tap: the key stays down TAP_HOLD from when the chip had it.
+            let until = key_at + TAP_HOLD;
+            let now = Instant::now();
+            if until > now {
+                thread::sleep(until - now);
+            }
+        }
+        after_key = is_key;
+        let wait = is_key && *unanswered < 8 && answered;
+        let tries = if wait { KEY_TRIES } else { 1 };
+        for t in 0..tries {
+            let before = acks.load(Ordering::SeqCst);
+            p.write_all(&f)?;
+            if !wait {
+                key_at = Instant::now() + wire_time(f.len(), baud);
+                break;
+            }
+            if wait_for_ack(acks, before) {
+                key_at = Instant::now();
+                *unanswered = 0;
+                break;
+            }
+            key_at = Instant::now();
+            if t + 1 == tries {
+                *unanswered += 1;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Waits briefly for the chip to answer a keyboard report (about 2 ms at 115200 baud, 25 ms at 9600).
 fn wait_for_ack(acks: &AtomicU32, before: u32) -> bool {
@@ -720,4 +733,127 @@ mod tests {
         assert!(find(&lone).is_none());
         assert!(!is_part(0x1A86, 0x7523, &lone));
     }
+
+    /// A stand-in for the chip's serial port: notes when each frame arrives, and answers
+    /// keyboard reports (after `drop` of them go unanswered) unless `mute`.
+    struct FakeChip {
+        log: Vec<(Instant, Vec<u8>)>,
+        acks: Arc<AtomicU32>,
+        drop: usize,
+        mute: bool,
+    }
+
+    impl FakeChip {
+        fn new(acks: &Arc<AtomicU32>) -> Self {
+            FakeChip { log: Vec::new(), acks: acks.clone(), drop: 0, mute: false }
+        }
+    }
+
+    impl Write for FakeChip {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.log.push((Instant::now(), buf.to_vec()));
+            if buf.get(3) == Some(&ch9329::KEYBOARD) && !self.mute {
+                if self.drop > 0 {
+                    self.drop -= 1;
+                } else {
+                    self.acks.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const DOWN_ARROW: u8 = 0x51;
+
+    #[test]
+    fn a_tapped_arrow_stays_down_long_enough_to_be_seen() {
+        let acks = Arc::new(AtomicU32::new(0));
+        let mut chip = FakeChip::new(&acks);
+        let mut keys = Keys::default();
+        let mut unanswered = 0;
+        let frames = translate(&proto::key_msg(DOWN_ARROW, true, false), &mut keys, (1920, 1080));
+        write_frames(&mut chip, frames, &acks, true, &mut unanswered, BAUD).unwrap();
+        assert_eq!(chip.log.len(), 2, "one press and one release, each sent once");
+        assert_eq!(&chip.log[0].1[5..13], &[0, 0, DOWN_ARROW, 0, 0, 0, 0, 0]);
+        assert_eq!(&chip.log[1].1[5..13], &[0u8; 8]);
+        let held = chip.log[1].0 - chip.log[0].0;
+        assert!(held >= TAP_HOLD, "held {held:?}");
+        assert!(held < Duration::from_millis(250), "held {held:?}: a server would start repeating it");
+        assert_eq!(unanswered, 0);
+        // Letting the key go afterwards sends nothing more: it was already let go.
+        let frames = translate(&proto::key_msg(DOWN_ARROW, false, false), &mut keys, (1920, 1080));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn a_report_the_chip_misses_goes_again() {
+        let acks = Arc::new(AtomicU32::new(0));
+        let mut chip = FakeChip::new(&acks);
+        chip.drop = 1;
+        let mut unanswered = 0;
+        let frames = Keys::default().apply(DOWN_ARROW, true, false);
+        write_frames(&mut chip, frames, &acks, true, &mut unanswered, BAUD).unwrap();
+        assert_eq!(chip.log.len(), 3, "press, press again, release");
+        assert_eq!(chip.log[0].1, chip.log[1].1);
+        assert!(chip.log[2].0 - chip.log[1].0 >= TAP_HOLD);
+        assert_eq!(unanswered, 0);
+    }
+
+    #[test]
+    fn a_chip_that_never_answers_still_gets_a_full_tap() {
+        let acks = Arc::new(AtomicU32::new(0));
+        let mut chip = FakeChip::new(&acks);
+        chip.mute = true;
+        let mut unanswered = 0;
+        // Not waited on at all (it never answered when asked who it was), at the factory 9600 baud.
+        let frames = Keys::default().apply(DOWN_ARROW, true, false);
+        write_frames(&mut chip, frames, &acks, false, &mut unanswered, BAUD_FACTORY).unwrap();
+        assert_eq!(chip.log.len(), 2);
+        // The press is still on the wire for a while after it's written; the hold counts from
+        // when the chip has all of it.
+        assert!(chip.log[1].0 - chip.log[0].0 >= TAP_HOLD + wire_time(chip.log[0].1.len(), BAUD_FACTORY));
+    }
+
+    #[test]
+    fn a_chip_that_stops_answering_is_no_longer_waited_on() {
+        let acks = Arc::new(AtomicU32::new(0));
+        let mut chip = FakeChip::new(&acks);
+        chip.mute = true;
+        let mut unanswered = 7;
+        let frames = Keys::default().apply(DOWN_ARROW, true, false);
+        write_frames(&mut chip, frames, &acks, true, &mut unanswered, BAUD).unwrap();
+        // Three tries for the press, all unanswered: that's eight reports in a row...
+        assert_eq!(unanswered, 8);
+        let n = chip.log.len();
+        let frames = Keys::default().apply(DOWN_ARROW, true, false);
+        let started = Instant::now();
+        write_frames(&mut chip, frames, &acks, true, &mut unanswered, BAUD).unwrap();
+        // ...and from then on each report goes once, without waiting.
+        assert_eq!(chip.log.len(), n + 2);
+        assert!(started.elapsed() < TAP_HOLD + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn nine_six_hundred_baud_takes_its_time() {
+        // A 14-byte keyboard frame: about 1.2 ms at 115200, 14.6 ms at 9600.
+        assert_eq!(wire_time(14, 115_200), Duration::from_micros(1215));
+        assert_eq!(wire_time(14, 9_600), Duration::from_micros(14583));
+    }
+
+    #[test]
+    fn mouse_frames_go_without_waiting() {
+        let acks = Arc::new(AtomicU32::new(0));
+        let mut chip = FakeChip::new(&acks);
+        chip.mute = true;
+        let mut unanswered = 0;
+        let started = Instant::now();
+        write_frames(&mut chip, vec![ch9329::mouse_rel(0, 1, 1, 0), ch9329::mouse_rel(0, 1, 1, 0)], &acks, true, &mut unanswered, BAUD).unwrap();
+        assert_eq!(chip.log.len(), 2);
+        assert!(started.elapsed() < Duration::from_millis(30));
+        assert_eq!(unanswered, 0);
+    }
+
 }

@@ -120,11 +120,21 @@ unsafe fn ours_in_front() -> bool {
     pid == GetCurrentProcessId()
 }
 
+/// Tests: take keys typed by the test itself (SendInput), with no window of ours in front.
+#[cfg(test)]
+static TESTING: AtomicBool = AtomicBool::new(false);
+fn testing() -> bool {
+    #[cfg(test)]
+    return TESTING.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    false
+}
+
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) && ours_in_front() {
+    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) && (testing() || ours_in_front()) {
         let k = &*(lparam as *const KBDLLHOOKSTRUCT);
         // Keys typed by other programs (on-screen keyboards, automation) are left alone.
-        if k.flags & LLKHF_INJECTED == 0 {
+        if k.flags & LLKHF_INJECTED == 0 || testing() {
             let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             match usage_for(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED != 0) {
                 Some(Some(u)) => {
@@ -314,4 +324,132 @@ mod tests {
         assert_eq!(usage_for(0xA0, 0x2A, false), Some(Some(0xE1))); // left Shift
         assert_eq!(usage_for(0xA0, 0x2A, true), Some(None)); // the made-up Shift
     }
+
+    #[test]
+    fn laptop_arrows_and_the_keys_around_them() {
+        // Arrows, the block above them and their keypad twins (a ThinkPad has no keypad, but
+        // its arrows and Home/End/PgUp/PgDn come as the same extended keys).
+        let cases = [
+            (0x26, 0x48, true, 0x52), // Up
+            (0x28, 0x50, true, 0x51), // Down
+            (0x25, 0x4B, true, 0x50), // Left
+            (0x27, 0x4D, true, 0x4F), // Right
+            (0x24, 0x47, true, 0x4A), // Home
+            (0x23, 0x4F, true, 0x4D), // End
+            (0x21, 0x49, true, 0x4B), // Page Up
+            (0x22, 0x51, true, 0x4E), // Page Down
+            (0x2D, 0x52, true, 0x49), // Insert
+            (0x2E, 0x53, true, 0x4C), // Delete
+            (0x0D, 0x1C, false, 0x28), // Enter
+            (0x0D, 0x1C, true, 0x58), // keypad Enter
+            (0x1B, 0x01, false, 0x29), // Esc
+            (0x7A, 0x57, false, 0x44), // F11
+            (0x7B, 0x58, false, 0x45), // F12
+            (0x70, 0x3B, false, 0x3A), // F1
+            (0x77, 0x42, false, 0x41), // F8
+            (0x79, 0x44, false, 0x43), // F10
+            (0x20, 0x39, false, 0x2C), // Space
+        ];
+        for (vk, scan, ext, want) in cases {
+            assert_eq!(usage_for(vk, scan, ext), Some(Some(want)), "vk {vk:#x} scan {scan:#x}");
+        }
+    }
+
+    #[test]
+    fn arrows_with_num_lock_on_send_no_extra_shift() {
+        // With Num Lock on, Windows wraps an arrow in a made-up Shift (flagged extended):
+        // only the arrow itself may reach the server.
+        let seq = [(0xA0, 0x2A, true), (0x28, 0x50, true), (0xA0, 0x2A, true)];
+        let sent: Vec<_> = seq.iter().filter_map(|&(vk, sc, ext)| usage_for(vk, sc, ext).flatten()).collect();
+        assert_eq!(sent, vec![0x51]);
+    }
+
+    #[test]
+    fn a_key_with_no_scan_code_is_worked_out_from_its_virtual_key() {
+        // Some keyboard drivers and remapping tools give no scan code.
+        #[cfg(windows)]
+        assert_eq!(usage_for(0x41, 0, false), Some(Some(0x04))); // A
+        // Media keys have no USB key code here and stay with Windows.
+        assert_eq!(usage_for_scan(0x22, true), None);
+    }
+
+    #[test]
+    fn every_letter_and_digit_has_its_own_code() {
+        let mut seen = std::collections::BTreeSet::new();
+        for scan in (0x02..=0x0B).chain(0x10..=0x19).chain(0x1E..=0x26).chain(0x2C..=0x32) {
+            let u = usage_for_scan(scan, false).unwrap();
+            assert!(seen.insert(u), "scan {scan:#x} gives {u:#x} twice");
+        }
+        assert_eq!(seen.len(), 36);
+    }
+
+    /// The real hook on a real Windows desktop: keys typed with SendInput are caught, turned
+    /// into USB key codes, kept from Windows, and still caught after the hook is put back.
+    #[cfg(windows)]
+    #[test]
+    fn the_hook_catches_keys_on_a_real_desktop() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        };
+
+        fn press(vk: u16, scan: u16, extended: bool) -> u32 {
+            let mut inputs = [false, true].map(|up| {
+                let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                if up {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+                }
+            });
+            unsafe { SendInput(2, inputs.as_mut_ptr(), std::mem::size_of::<INPUT>() as i32) }
+        }
+        fn caught(want: usize) -> Vec<(u8, bool)> {
+            let until = Instant::now() + Duration::from_secs(2);
+            let mut got = Vec::new();
+            while got.len() < want && Instant::now() < until {
+                got.extend(take());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            got
+        }
+
+        TESTING.store(true, Ordering::SeqCst);
+        start(&egui::Context::default());
+        let until = Instant::now() + Duration::from_secs(2);
+        while !running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(running(), "the hook didn't go in");
+        set_active(true);
+        let _ = take();
+
+        if press(0x28, 0x50, true) == 0 {
+            // No desktop to type on (e.g. a service account): nothing more can be checked here.
+            set_active(false);
+            eprintln!("SKIPPED: SendInput has no desktop here");
+            return;
+        }
+        assert_eq!(caught(2), vec![(0x51, true), (0x51, false)], "Down arrow");
+        press(0x41, 0x1E, false);
+        assert_eq!(caught(2), vec![(0x04, true), (0x04, false)], "A");
+
+        // Put the hook back, as the app does when the server takes the keyboard again.
+        rearm();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(running());
+        press(0x26, 0x48, true);
+        assert_eq!(caught(2), vec![(0x52, true), (0x52, false)], "Up arrow after rearm");
+
+        // Let go: keys stay with Windows.
+        set_active(false);
+        press(0x10, 0x2A, false); // Shift: harmless wherever it lands
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(take().is_empty());
+        TESTING.store(false, Ordering::SeqCst);
+        eprintln!("hook test ran on a real desktop");
+    }
+
 }

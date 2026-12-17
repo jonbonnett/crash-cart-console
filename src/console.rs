@@ -957,7 +957,15 @@ impl Console {
     /// Windows: the keys the hook caught since last time, sent on to the server.
     #[cfg(windows)]
     fn take_hooked_keys(&mut self, ctx: &egui::Context) {
-        for (u, down) in crate::winkeys::take() {
+        let keys = crate::winkeys::take();
+        self.hooked_keys(ctx, keys);
+    }
+
+    /// The keys the Windows hook caught (USB key code, pressed), sent on to the server. Built on
+    /// every system so the tests can run it anywhere.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn hooked_keys(&mut self, ctx: &egui::Context, keys: Vec<(u8, bool)>) {
+        for (u, down) in keys {
             if down {
                 // Held keys repeat on this PC; the server repeats them itself (an Openterface
                 // taps keys instead of holding them, so there the repeats carry on tapping).
@@ -970,8 +978,11 @@ impl Console {
                 self.key(u, false);
             }
             if [proto::LCTRL, proto::LALT, proto::LSHIFT].iter().all(|m| self.held.contains(m)) {
-                crate::winkeys::set_active(false);
-                let _ = crate::winkeys::take();
+                #[cfg(windows)]
+                {
+                    crate::winkeys::set_active(false);
+                    let _ = crate::winkeys::take();
+                }
                 self.release_all();
                 self.kb_focus = false;
                 self.unlock(ctx);
@@ -1378,3 +1389,98 @@ impl eframe::App for Console {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    const DOWN_ARROW: u8 = 0x51;
+    const A: u8 = 0x04;
+
+    /// A console connected to a stand-in adapter; returns what the console sends it.
+    fn console(kind: usbdev::Kind) -> (Console, Receiver<Vec<u8>>, egui::Context) {
+        let mut c = Console::new(None, None, None);
+        let (d, rx, _etx, _alive) = Dongle::other(kind, "test");
+        c.dongle = Some(d);
+        c.kb_focus = true;
+        (c, rx, egui::Context::default())
+    }
+
+    /// The key messages sent so far: (USB key code, pressed, all keys up).
+    fn keys_sent(rx: &Receiver<Vec<u8>>) -> Vec<(u8, bool, bool)> {
+        rx.try_iter().filter_map(|m| match m[..] {
+            [b'k', u, _, down, all_up] => Some((u, down != 0, all_up != 0)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_hooked_key_press_and_release_reach_the_server() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::StarTech);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true), (DOWN_ARROW, false)]);
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, true, false), (DOWN_ARROW, false, true)]);
+        assert!(c.held.is_empty());
+    }
+
+    #[test]
+    fn the_startech_server_repeats_held_keys_itself() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::StarTech);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true)]);
+        c.last_repeat_tap = Instant::now() - Duration::from_secs(1);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true), (DOWN_ARROW, true)]);
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, true, false)]);
+    }
+
+    #[test]
+    fn kvm_go_repeats_are_tapped_no_faster_than_the_taps_go_out() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::Openterface);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true)]);
+        // This PC's repeats come about every 33 ms; only one per REPEAT_TAP_EVERY goes on.
+        c.last_repeat_tap = Instant::now() - REPEAT_TAP_EVERY;
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true)]);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true)]);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, false)]);
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, true, false), (DOWN_ARROW, true, false), (DOWN_ARROW, false, true)]);
+    }
+
+    #[test]
+    fn held_modifiers_are_never_tapped() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::Openterface);
+        c.last_repeat_tap = Instant::now() - Duration::from_secs(1);
+        c.hooked_keys(&ctx, vec![(proto::LSHIFT, true), (proto::LSHIFT, true), (A, true), (A, false), (proto::LSHIFT, false)]);
+        assert_eq!(keys_sent(&rx), vec![(proto::LSHIFT, true, false), (A, true, false), (A, false, false), (proto::LSHIFT, false, true)]);
+    }
+
+    #[test]
+    fn a_release_without_its_press_sends_nothing() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::StarTech);
+        c.hooked_keys(&ctx, vec![(A, false)]);
+        assert!(keys_sent(&rx).is_empty());
+    }
+
+    #[test]
+    fn ctrl_alt_shift_gives_the_keyboard_back() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::StarTech);
+        c.hooked_keys(&ctx, vec![(proto::LCTRL, true), (proto::LALT, true), (proto::LSHIFT, true), (A, true)]);
+        assert!(!c.kb_focus);
+        assert!(c.held.is_empty());
+        let sent = keys_sent(&rx);
+        // The three presses, then all three let go, the last saying everything is up; the A
+        // after the release isn't sent.
+        assert_eq!(sent.len(), 6);
+        assert!(sent[3..].iter().all(|k| !k.1));
+        assert!(sent[5].2);
+        assert!(!sent.iter().any(|k| k.0 == A));
+    }
+
+    #[test]
+    fn everything_up_is_said_again_shortly_after() {
+        let (mut c, rx, ctx) = console(usbdev::Kind::Openterface);
+        c.hooked_keys(&ctx, vec![(DOWN_ARROW, true), (DOWN_ARROW, false)]);
+        let _ = keys_sent(&rx);
+        std::thread::sleep(KEY_UP_AGAIN + Duration::from_millis(5));
+        c.run_scheduled();
+        assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, false, true)]);
+    }
+}
