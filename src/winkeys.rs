@@ -426,12 +426,7 @@ mod tests {
         set_active(true);
         let _ = take();
 
-        if press(0x28, 0x50, true) == 0 {
-            // No desktop to type on (e.g. a service account): nothing more can be checked here.
-            set_active(false);
-            eprintln!("SKIPPED: SendInput has no desktop here");
-            return;
-        }
+        assert_eq!(press(0x28, 0x50, true), 2, "SendInput found no desktop to type on");
         assert_eq!(caught(2), vec![(0x51, true), (0x51, false)], "Down arrow");
         press(0x41, 0x1E, false);
         assert_eq!(caught(2), vec![(0x04, true), (0x04, false)], "A");
@@ -449,7 +444,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(take().is_empty());
         TESTING.store(false, Ordering::SeqCst);
-        eprintln!("hook test ran on a real desktop");
     }
 
 }
