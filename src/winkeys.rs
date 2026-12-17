@@ -77,13 +77,14 @@ pub fn start(ctx: &egui::Context) {
             }
             let Some((u, down)) = key else { continue };
             let o = keys.key(u, down, others, now);
-            for m in o.send {
-                let _ = tx.send(m);
-            }
             if o.released {
+                // Stop catching keys first, then let go of them on the server.
                 ACTIVE.store(false, Ordering::SeqCst);
                 RELEASED.store(true, Ordering::SeqCst);
                 ctx.request_repaint();
+            }
+            for m in o.send {
+                let _ = tx.send(m);
             }
         })
         .ok();
