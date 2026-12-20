@@ -1,6 +1,7 @@
-//! The app's chrome, following Apple's macOS Human Interface Guidelines: a floating HUD
-//! toolbar with icon buttons and help tags, a Settings window with General / Picture /
-//! Advanced tabs, a HUD keyboard viewer, alerts, and the empty state.
+//! The app's chrome, following Apple's macOS Human Interface Guidelines
+//! (https://developer.apple.com/design/human-interface-guidelines/designing-for-macos):
+//! a floating HUD toolbar with icon buttons and help tags, a Settings window with General /
+//! Picture / Advanced tabs, a HUD keyboard viewer, alerts, and the empty state.
 
 use super::*;
 use crate::macmenu::Action;
@@ -52,10 +53,11 @@ impl Icon {
     }
 }
 
+type SymbolCache = std::collections::HashMap<(Icon, u32), Option<(egui::TextureHandle, Vec2)>>;
+
 thread_local! {
     /// SF Symbols already drawn: (icon, size in device pixels × 4) → texture and size in points.
-    static SYMBOLS: std::cell::RefCell<std::collections::HashMap<(Icon, u32), Option<(egui::TextureHandle, Vec2)>>> =
-        Default::default();
+    static SYMBOLS: std::cell::RefCell<SymbolCache> = Default::default();
 }
 
 /// Draw the icon as the Mac's own SF Symbol at `pt` points. False when the symbol isn't
@@ -550,6 +552,12 @@ impl Console {
         ui.add_space(2.0);
     }
 
+    /// Keeps a popover centered under its button without clipping past either window edge.
+    fn clamp_popup_x(ctx: &egui::Context, center_x: f32, width: f32) -> f32 {
+        let max_x = (ctx.screen_rect().max.x - width - 8.0).max(8.0);
+        (center_x - width / 2.0).clamp(8.0, max_x)
+    }
+
     /// A HUD popover hanging under a toolbar button, with an arrow pointing at it. Closes when
     /// clicking elsewhere or pressing Escape. Only one popover shows at a time.
     fn hud_popup(&mut self, ui: &mut egui::Ui, which: u8, button: &egui::Response, width: f32, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
@@ -561,8 +569,9 @@ impl Console {
             return;
         }
         let ctx = ui.ctx().clone();
+        let x = Self::clamp_popup_x(&ctx, button.rect.center().x, width);
         let r = egui::Area::new(egui::Id::new(("hud-popup", which)))
-            .fixed_pos(Pos2::new(button.rect.center().x - width / 2.0, button.rect.max.y + 12.0))
+            .fixed_pos(Pos2::new(x, button.rect.max.y + 12.0))
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
                 hud_style(ui);
@@ -718,7 +727,9 @@ impl Console {
         }
         let button = self.type_button.unwrap_or(bar);
         let width = 384.0;
-        let x = (button.center().x - width / 2.0).max(8.0);
+        let x = Self::clamp_popup_x(ctx, button.center().x, width);
+        let can_type = !self.type_text.is_empty() && self.connected();
+        let submit_key = can_type && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let r = egui::Area::new(egui::Id::new("type-box"))
             .fixed_pos(Pos2::new(x, button.max.y + 12.0))
             .order(egui::Order::Foreground)
@@ -743,8 +754,8 @@ impl Console {
                     }
                     ui.add_space(4.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let n = self.type_text.chars().count();
-                        if ui.add_enabled(n > 0 && self.connected(), default_button("Type")).clicked() {
+                        let clicked = ui.add_enabled(can_type, default_button("Type")).on_hover_text("Type text (⌘Return)").clicked();
+                        if clicked || submit_key {
                             let text = std::mem::take(&mut self.type_text);
                             self.type_out(&text, self.type_enter);
                             self.show_type = false;
@@ -769,7 +780,7 @@ impl Console {
         }
         let Some(button) = self.grab_button.filter(|_| self.bar_rect.is_some()) else { return };
         let width = 520.0;
-        let x = (button.center().x - width / 2.0).max(8.0);
+        let x = Self::clamp_popup_x(ctx, button.center().x, width);
         let r = egui::Area::new(egui::Id::new("text-grab-panel"))
             .fixed_pos(Pos2::new(x, button.max.y + 12.0))
             .order(egui::Order::Foreground)
@@ -944,8 +955,12 @@ impl Console {
                 .frame(egui::Frame::none().fill(bg()).inner_margin(egui::Margin { left: 20.0, right: 20.0, top, bottom }))
                 .show(ctx, |ui| {
                     // Measured in a scope of its own: the panel itself always fills the window.
-                    let used = ui.scope(|ui| self.settings_contents(ui)).response.rect.height();
-                    let wanted = (used + top + bottom).ceil();
+                    // Cap height and scroll if e.g. Advanced lists many USB devices.
+                    let mut used = 0.0_f32;
+                    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                        used = ui.scope(|ui| self.settings_contents(ui)).response.rect.height();
+                    });
+                    let wanted = (used + top + bottom).ceil().min(680.0);
                     if (wanted - self.settings_height).abs() > 1.0 {
                         self.settings_height = wanted;
                         ctx.request_repaint();
@@ -1050,7 +1065,7 @@ impl Console {
 
     fn settings_picture(&mut self, ui: &mut egui::Ui) {
         if self.openterface() {
-            form_note(ui, &format!("The {}'s picture is digital (HDMI), so it needs no adjusting.", self.adapter_name()));
+            form_note(ui, &format!("The {}'s picture is digital, so it needs no adjusting.", self.adapter_name()));
             return;
         }
         let on = self.connected();

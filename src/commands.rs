@@ -139,6 +139,8 @@ impl Console {
     pub(super) fn menu_state(&self) -> MenuState {
         MenuState {
             connected: self.connected(),
+            openterface: self.openterface(),
+            drive_on_server: if self.has_drive() { self.st.drive_on_server } else { None },
             fit: self.zoom == Zoom::Fit,
             keyboard: self.show_keyboard,
             fullscreen: self.fullscreen,

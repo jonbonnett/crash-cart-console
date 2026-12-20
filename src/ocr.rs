@@ -219,9 +219,10 @@ mod tests {
 
     #[test]
     fn small_pictures_are_enlarged_and_padded() {
-        // 4 × 4 white with one black pixel.
+        // 4 × 4 white with one black pixel at (2, 1).
         let mut px = vec![255u8; 4 * 4 * 4];
-        px[(1 * 4 + 2) * 4..(1 * 4 + 2) * 4 + 3].copy_from_slice(&[0, 0, 0]);
+        let p = (4 + 2) * 4;
+        px[p..p + 3].copy_from_slice(&[0, 0, 0]);
         let (out, w, h) = prepare(&px, 4, 4);
         assert_eq!((w, h), (4 * 3 + 2 * PAD, 4 * 3 + 2 * PAD));
         // The border takes the background colour (white), the black pixel becomes 3 × 3.
