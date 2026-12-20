@@ -1,6 +1,6 @@
 [package]
 name = "crash-cart-console"
-version = "2.0.0"
+version = "2.1.0"
 readme = "README.md"
 edition = "2021"
 description = "Mac and Windows console for a USB crash cart dongle: the server's VGA screen plus its keyboard and mouse"
