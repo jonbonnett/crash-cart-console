@@ -63,6 +63,19 @@ unsafe fn size_and_rate(t: &IMFMediaType) -> Option<(u32, u32, f64)> {
     Some((w, h, rate.unwrap_or(0.0)))
 }
 
+/// Current video dimensions, frame rate and row stride; rejects empty formats so downstream
+/// stride math never underflows on `h - 1`.
+unsafe fn current_format(reader: &IMFSourceReader, stream: u32) -> Result<(usize, usize, f64, i32), Failure> {
+    let current = reader.GetCurrentMediaType(stream).map_err(|e| gone("Media Foundation", e))?;
+    let Some((w, h, fps)) = size_and_rate(&current).filter(|&(w, h, _)| w > 0 && h > 0) else {
+        return Err(Failure::Gone("The KVM-Go reported an empty video format.".into()));
+    };
+    let (w, h) = (w as usize, h as usize);
+    // Uncompressed RGB can be stored bottom-up (a negative stride).
+    let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
+    Ok((w, h, fps, stride))
+}
+
 unsafe fn capture(id: (u16, u16), sink: &Sink, alive: &AtomicBool) -> Result<(), Failure> {
     let Some((activate, name)) = find(id).map_err(|e| gone("Couldn't list the cameras", e))? else {
         return Err(Failure::Gone("The KVM-Go's video isn't showing as a camera yet.".into()));
@@ -107,12 +120,8 @@ unsafe fn read(source: &IMFMediaSource, name: String, sink: &Sink, alive: &Atomi
     reader
         .SetCurrentMediaType(stream, None, &out)
         .map_err(|e| gone("Windows can't turn the KVM-Go's video into pixels", e))?;
-    let current = reader.GetCurrentMediaType(stream).map_err(|e| gone("Media Foundation", e))?;
-    let (w, h, fps) = size_and_rate(&current).unwrap_or((0, 0, 0.0));
-    let (w, h) = (w as usize, h as usize);
-    // Uncompressed RGB can be stored bottom-up (a negative stride).
-    let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or((w * 4) as i32);
-    sink.state.set_format(name, w as u32, h as u32, fps);
+    let (mut w, mut h, mut fps, mut stride) = current_format(&reader, stream)?;
+    sink.state.set_format(name.clone(), w as u32, h as u32, fps);
 
     while alive.load(Ordering::SeqCst) {
         let mut flags = 0u32;
@@ -122,6 +131,10 @@ unsafe fn read(source: &IMFMediaSource, name: String, sink: &Sink, alive: &Atomi
             .map_err(|_| Failure::Gone("Disconnected.".into()))?;
         if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 | MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
             return Err(Failure::Gone("Disconnected.".into()));
+        }
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            (w, h, fps, stride) = current_format(&reader, stream)?;
+            sink.state.set_format(name.clone(), w as u32, h as u32, fps);
         }
         let Some(sample) = sample else { continue };
         let Ok(buf) = sample.ConvertToContiguousBuffer() else { continue };

@@ -13,19 +13,23 @@ pub const FIRMWARE_FILE: &str = "cc.fc5";
 /// settings travel together on a USB stick), otherwise in %APPDATA%\Crash Cart Console.
 #[cfg(windows)]
 fn prefs_path() -> Option<PathBuf> {
-    let beside = exe_dir().map(|d| d.join("Crash Cart Console settings.txt"));
-    let roaming = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Crash Cart Console").join("settings.txt"));
-    // Whichever already holds settings wins; a new one goes beside the app if it can.
-    if let Some(p) = [&beside, &roaming].into_iter().flatten().find(|p| p.is_file()) {
-        return Some(p.clone());
-    }
-    match beside {
-        Some(p) if std::fs::OpenOptions::new().append(true).create(true).open(&p).is_ok() => {
-            let _ = std::fs::remove_file(&p); // only checking it can be written
-            Some(p)
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let beside = exe_dir().map(|d| d.join("Crash Cart Console settings.txt"));
+        let roaming = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Crash Cart Console").join("settings.txt"));
+        // Whichever already holds settings wins; a new one goes beside the app if it can.
+        if let Some(p) = [&beside, &roaming].into_iter().flatten().find(|p| p.is_file()) {
+            return Some(p.clone());
         }
-        _ => roaming,
-    }
+        match beside {
+            Some(p) if std::fs::OpenOptions::new().append(true).create(true).open(&p).is_ok() => {
+                let _ = std::fs::remove_file(&p); // only checking it can be written
+                Some(p)
+            }
+            _ => roaming,
+        }
+    })
+    .clone()
 }
 
 /// The folder the app itself is in.
@@ -50,19 +54,30 @@ fn read_pref(key: &str) -> Option<String> {
     text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().to_string())
 }
 
-fn write_pref(key: &str, value: &str) {
-    let Some(path) = prefs_path() else { return };
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+fn merge_prefs(old: &str, pairs: &[(&str, &str)]) -> String {
     let mut lines: Vec<String> = old
         .lines()
-        .filter(|l| !l.starts_with(&format!("{key}=")))
+        .filter(|l| !pairs.iter().any(|(k, _)| l.strip_prefix(k).is_some_and(|rest| rest.starts_with('='))))
         .map(str::to_string)
         .collect();
-    lines.push(format!("{key}={value}"));
+    for (k, v) in pairs {
+        lines.push(format!("{k}={v}"));
+    }
+    lines.join("\n") + "\n"
+}
+
+fn write_prefs(pairs: &[(&str, &str)]) {
+    let Some(path) = prefs_path() else { return };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = merge_prefs(&old, pairs);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, lines.join("\n") + "\n");
+    let _ = std::fs::write(path, updated);
+}
+
+fn write_pref(key: &str, value: &str) {
+    write_prefs(&[(key, value)]);
 }
 
 /// A remembered setting, if there is one and it reads back as a `T`.
@@ -70,9 +85,10 @@ pub fn saved<T: std::str::FromStr>(key: &str) -> Option<T> {
     read_pref(key)?.parse().ok()
 }
 
-/// Remember a setting for next time.
-pub fn save(key: &str, value: impl std::fmt::Display) {
-    write_pref(key, &value.to_string());
+/// Remember several settings in one file write.
+pub fn save_many(pairs: &[(&str, String)]) {
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    write_prefs(&refs);
 }
 
 /// Picture position (posX, posY) chosen for one screen mode, e.g. "1024x768@60".
@@ -195,5 +211,20 @@ pub fn file_state(dir: Option<&Path>) -> (bool, bool) {
     match dir {
         Some(d) => (has_fpga(d), d.join(FIRMWARE_FILE).is_file()),
         None => (false, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_prefs_replaces_updated_keys_and_keeps_others() {
+        let old = "data_dir=/opt/cart\nmouse_hz=60\npos_1024x768@60=1,-2\n";
+        let merged = merge_prefs(old, &[("mouse_hz", "250"), ("swap_buttons", "true")]);
+        assert_eq!(
+            merged,
+            "data_dir=/opt/cart\npos_1024x768@60=1,-2\nmouse_hz=250\nswap_buttons=true\n"
+        );
     }
 }

@@ -78,8 +78,9 @@ fn take_sample(sink: &Sink, sample: &CMSampleBuffer) {
     unsafe { CVPixelBufferUnlockBaseAddress(&img, CVPixelBufferLockFlags::ReadOnly) };
 }
 
-/// Asks for camera permission if it hasn't been given or refused yet. Waits for the answer.
-fn permission() -> Result<(), Failure> {
+/// Asks for camera permission if it hasn't been given or refused yet. Waits for the answer,
+/// stopping early if `alive` goes false.
+fn permission(alive: &AtomicBool) -> Result<(), Failure> {
     let video = unsafe { AVMediaTypeVideo }.ok_or_else(|| Failure::Stop("This Mac has no video support.".into()))?;
     let refused = || {
         Failure::Stop(
@@ -95,9 +96,17 @@ fn permission() -> Result<(), Failure> {
                 let _ = tx.send(granted.as_bool());
             });
             unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &block) };
-            match rx.recv_timeout(Duration::from_secs(600)) {
-                Ok(true) => Ok(()),
-                _ => Err(refused()),
+            let until = std::time::Instant::now() + Duration::from_secs(600);
+            loop {
+                if !alive.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(refused()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() >= until => return Err(refused()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
         }
         _ => Err(refused()),
@@ -146,7 +155,10 @@ fn best_format(device: &AVCaptureDevice) -> Option<Choice> {
 }
 
 pub fn run(id: (u16, u16), sink: &Sink, alive: &AtomicBool) -> Result<(), Failure> {
-    permission()?;
+    permission(alive)?;
+    if !alive.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let Some(device) = find(id) else {
         return Err(Failure::Gone("The KVM-Go's video isn't showing as a camera yet.".into()));
     };
@@ -171,9 +183,12 @@ pub fn run(id: (u16, u16), sink: &Sink, alive: &AtomicBool) -> Result<(), Failur
         let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[value]);
         output.setVideoSettings(Some(&settings));
         output.setSampleBufferDelegate_queue(Some(ProtocolObject::from_ref(&*delegate)), Some(&queue));
-        if session.canAddOutput(&output) {
-            session.addOutput(&output);
+        if !session.canAddOutput(&output) {
+            output.setSampleBufferDelegate_queue(None, None);
+            session.commitConfiguration();
+            return Err(Failure::Gone("Couldn't attach the KVM-Go's video output.".into()));
         }
+        session.addOutput(&output);
         // After adding the input, so the session doesn't put its own preset back.
         let mut size = (0, 0, 0.0);
         if let Some((format, range, w, h)) = best_format(&device) {

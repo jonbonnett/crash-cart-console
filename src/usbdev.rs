@@ -430,7 +430,16 @@ impl Dongle {
                             }
                             video.cancel_all();
                             while video.pending() > 0 {
-                                let _ = video.wait_next_complete(Duration::from_millis(500));
+                                if !alive.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if video.wait_next_complete(Duration::from_millis(500)).is_none() {
+                                    gone(format!("Video reader stopped: {e}. Unplug the dongle, wait a few seconds and plug it in again."));
+                                    break;
+                                }
+                            }
+                            if !alive.load(Ordering::SeqCst) {
+                                break;
                             }
                             decoder.lock().unwrap().reset_partial();
                             thread::sleep(Duration::from_millis(100 << errors.min(4)));

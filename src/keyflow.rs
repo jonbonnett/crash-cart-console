@@ -70,7 +70,10 @@ impl HookedKeys {
                 self.confirm = Some((now + KEY_UP_AGAIN, u));
             }
         }
-        if [proto::LCTRL, proto::LALT, proto::LSHIFT].iter().all(|m| self.held.contains(m)) {
+        let ctrl = self.held.contains(&proto::LCTRL) || self.held.contains(&proto::RCTRL);
+        let alt = self.held.contains(&proto::LALT) || self.held.contains(&proto::RALT);
+        let shift = self.held.contains(&proto::LSHIFT) || self.held.contains(&proto::RSHIFT);
+        if ctrl && alt && shift {
             out.send.extend(self.release_all(others_down, now));
             out.released = true;
         }
@@ -185,6 +188,17 @@ mod tests {
         assert_eq!(sent.len(), 4);
         assert!(sent[1..].iter().all(|k| !k.1));
         assert!(sent[3].2);
+    }
+
+    #[test]
+    fn right_ctrl_alt_shift_also_gives_the_keyboard_back() {
+        let t = Instant::now();
+        let mut k = HookedKeys::new(false);
+        k.key(proto::RCTRL, true, false, t);
+        k.key(proto::RALT, true, false, t);
+        let out = k.key(proto::RSHIFT, true, false, t);
+        assert!(out.released);
+        assert!(!k.holding());
     }
 
     #[test]

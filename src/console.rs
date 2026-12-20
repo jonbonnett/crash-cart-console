@@ -410,6 +410,13 @@ impl Console {
         }
         self.held.clear();
         self.vmods.clear();
+        self.scheduled.clear();
+        self.confirm_up.set(None);
+        self.mode_fix = None;
+        self.status_retry = None;
+        self.firmware_prompt = None;
+        self.installing_until = None;
+        self.cancel_text_grab();
         self.overlay = Some(reason.to_string());
         self.progress = None;
         self.message = reason.lines().next().unwrap_or("").to_string();
@@ -1153,11 +1160,24 @@ impl Console {
     fn type_out(&mut self, text: &str, enter: bool) {
         let mut at = Instant::now();
         let step = Duration::from_millis(15);
+        // Openterface taps each key for TAP_HOLD + serial wire time (~41 ms at 115200 baud,
+        // ~55 ms at 9600) and merges a re-press that arrives while the key is still down.
+        // Leave enough room between presses of the same HID usage (e.g. "oo", "11", "Aa",
+        // "aba") so the first tap has cleanly ended before the second begins.
+        let min_same_key = if self.openterface() { Duration::from_millis(80) } else { Duration::ZERO };
+        let mut last_press: BTreeMap<u8, Instant> = BTreeMap::new();
         let mut keys: Vec<(u8, bool)> = text.chars().filter_map(proto::hid_for_char).collect();
         if enter {
             keys.push((0x28, false));
         }
         for (u, shift) in keys {
+            if let Some(&prev) = last_press.get(&u) {
+                let earliest = prev + min_same_key;
+                if at < earliest {
+                    at = earliest;
+                }
+            }
+            last_press.insert(u, at);
             if shift {
                 self.scheduled.push((at, proto::key_msg(proto::LSHIFT, true, false)));
             }
@@ -1424,5 +1444,74 @@ mod tests {
         std::thread::sleep(KEY_UP_AGAIN + Duration::from_millis(5));
         c.run_scheduled();
         assert_eq!(keys_sent(&rx), vec![(DOWN_ARROW, false, true)]);
+    }
+
+    #[test]
+    fn type_out_spaces_repeated_keys_on_kvm_go() {
+        let (mut kvm, _rx) = console(usbdev::Kind::Openterface);
+        kvm.type_out("book", false);
+        let downs: Vec<(Instant, u8)> = kvm
+            .scheduled
+            .iter()
+            .filter_map(|(t, m)| match m[..] {
+                [b'k', u, _, 1, _] if !proto::is_modifier(u) => Some((*t, u)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downs.len(), 4);
+        // Distinct keys ('b' -> 'o') stay 30 ms apart; repeated 'o' -> 'o' waits >= 80 ms.
+        assert_eq!(downs[1].0.duration_since(downs[0].0), Duration::from_millis(30));
+        assert!(downs[2].0.duration_since(downs[1].0) >= Duration::from_millis(80));
+        assert_eq!(downs[3].0.duration_since(downs[2].0), Duration::from_millis(30));
+
+        // Shifted then unshifted of the same HID usage ("Aa") also waits >= 80 ms.
+        kvm.scheduled.clear();
+        kvm.type_out("Aa", false);
+        let downs: Vec<Instant> = kvm
+            .scheduled
+            .iter()
+            .filter_map(|(t, m)| match m[..] {
+                [b'k', 0x04, _, 1, _] => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downs.len(), 2);
+        assert!(downs[1].duration_since(downs[0]) >= Duration::from_millis(80));
+
+        // StarTech keeps its 30 ms spacing for repeated keys.
+        let (mut st, _rx) = console(usbdev::Kind::StarTech);
+        st.type_out("oo", false);
+        let downs: Vec<Instant> = st
+            .scheduled
+            .iter()
+            .filter_map(|(t, m)| match m[..] {
+                [b'k', u, _, 1, _] if !proto::is_modifier(u) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downs.len(), 2);
+        assert_eq!(downs[1].duration_since(downs[0]), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn disconnect_clears_stale_session_state() {
+        let (mut c, _rx) = console(usbdev::Kind::StarTech);
+        c.type_out("secret", true);
+        c.confirm_up.set(Some((Instant::now() + KEY_UP_AGAIN, 0x04)));
+        c.firmware_prompt = Some(vec![1, 2, 3]);
+        c.installing_until = Some(Instant::now() + Duration::from_secs(10));
+        c.status_retry = Some(Instant::now() + Duration::from_secs(3));
+        c.grab.picking = true;
+        c.start_boot_key(0);
+
+        c.disconnect("Disconnected.");
+        assert!(c.scheduled.is_empty());
+        assert!(c.confirm_up.get().is_none());
+        assert!(c.firmware_prompt.is_none());
+        assert!(c.installing_until.is_none());
+        assert!(c.status_retry.is_none());
+        assert!(!c.grab.picking);
+        // One-Tap Key stays armed across an automatic drop (e.g. server reboot).
+        assert!(c.repeat.is_some());
     }
 }
