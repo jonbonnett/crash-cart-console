@@ -17,7 +17,11 @@ jobs:
       - run: cargo test
       - run: bash packaging/macos/build-mac.sh
       - uses: actions/upload-artifact@v7
-        with: { name: CrashCartConsole-mac, path: dist/mac/*.zip }
+        with:
+          name: CrashCartConsole-mac
+          path: |
+            dist/mac/*.zip
+            dist/mac/*.dmg
   windows:
     runs-on: windows-latest
     steps:
@@ -28,3 +32,23 @@ jobs:
       - run: pwsh -File packaging/windows/build-windows.ps1
       - uses: actions/upload-artifact@v7
         with: { name: CrashCartConsole-windows-x64, path: dist/windows/x64/*.zip }
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Crash Cart Console ${TAG#v}" \
+            --generate-notes

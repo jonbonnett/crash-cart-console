@@ -3,7 +3,7 @@
      everywhere, long paths, the current look for system dialogs, and runs without asking for
      administrator rights. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="CrashCartConsole" version="1.0.0.0"/>
+  <assemblyIdentity type="win32" name="CrashCartConsole" version="2.1.0.0"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
