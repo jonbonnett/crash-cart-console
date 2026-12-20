@@ -282,9 +282,14 @@ fn scale(v: i32, size: u32) -> u16 {
 }
 
 /// Turns one of the app's messages into the chip's frames (key and mouse messages only).
+#[cfg(test)]
 fn translate(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
+    translate_at(msg, keys, size, Instant::now())
+}
+
+fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant) -> Vec<Vec<u8>> {
     match msg {
-        [b'k', usage, _meta, down, all_up] => keys.apply(*usage, *down != 0, *all_up != 0, Instant::now()).into_iter().collect(),
+        [b'k', usage, _meta, down, all_up] => keys.apply(*usage, *down != 0, *all_up != 0, now).into_iter().collect(),
         [b'm', abs, buttons, x0, x1, y0, y1, z0, z1] => {
             let x = i16::from_be_bytes([*x0, *x1]) as i32;
             let y = i16::from_be_bytes([*y0, *y1]) as i32;
@@ -310,6 +315,20 @@ fn translate(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Expires due key taps and translates one incoming key or mouse message without losing the
+/// expiry's release report.
+fn expire_and_translate(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant) -> Vec<Vec<u8>> {
+    let mut frames: Vec<Vec<u8>> = keys.expire(now).into_iter().collect();
+    let next = translate_at(msg, keys, size, now);
+    // Avoid sending an identical empty keyboard report twice when "all keys up" lands on the
+    // same tick as the last tap expiring.
+    if next.len() == 1 && frames.last() == next.first() {
+        return frames;
+    }
+    frames.extend(next);
+    frames
 }
 
 /// What the keyboard-and-mouse chip last said about itself.
@@ -569,9 +588,13 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     Err(RecvTimeoutError::Timeout) => Vec::new(),
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
-                let mut frames: Vec<Vec<u8>> = keys.expire(Instant::now()).into_iter().collect();
+                let now = Instant::now();
+                let mut frames = match msg.first().copied() {
+                    Some(b'k') | Some(b'm') => expire_and_translate(&msg, &mut keys, video.size(), now),
+                    _ => keys.expire(now).into_iter().collect(),
+                };
                 match msg.first().copied() {
-                    Some(b'k') | Some(b'm') => frames = translate(&msg, &mut keys, video.size()),
+                    Some(b'k') | Some(b'm') => {}
                     // Re-attach the keyboard and mouse: let go of everything.
                     Some(b'h') => {
                         frames.push(keys.clear());
@@ -1000,6 +1023,28 @@ mod tests {
         assert_eq!(chip.log.len(), 2);
         assert!(started.elapsed() < Duration::from_millis(30));
         assert_eq!(unanswered, 0);
+    }
+
+    #[test]
+    fn expiring_tap_is_not_dropped_by_concurrent_mouse_or_key_up() {
+        let t = Instant::now();
+        let mut keys = Keys::default();
+        assert_eq!(expire_and_translate(&proto::key_msg(0x04, true, false), &mut keys, (1920, 1080), t).len(), 1);
+        // Mouse move arriving right when the tap expires must send the key-up report AND the mouse move.
+        let frames = expire_and_translate(&proto::mouse_msg(false, 0, 5, 0, 0), &mut keys, (1920, 1080), t + TAP_HOLD);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], ch9329::keyboard(0, &[]));
+        assert_eq!(frames[1][3], ch9329::MOUSE_REL);
+
+        // An ignored key-up arriving right when the tap expires must still send the expiry's key-up report.
+        expire_and_translate(&proto::key_msg(0x05, true, false), &mut keys, (1920, 1080), t);
+        let frames = expire_and_translate(&proto::key_msg(0x05, false, false), &mut keys, (1920, 1080), t + TAP_HOLD);
+        assert_eq!(frames, vec![ch9329::keyboard(0, &[])]);
+
+        // Re-pressing the same key at expiry sends the release first, then the fresh press.
+        expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t);
+        let frames = expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t + TAP_HOLD);
+        assert_eq!(frames, vec![ch9329::keyboard(0, &[]), ch9329::keyboard(0, &[0x06])]);
     }
 
 }

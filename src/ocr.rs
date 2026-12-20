@@ -157,11 +157,19 @@ mod imp {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     pub fn recognize(rgba: &[u8], w: usize, h: usize) -> Result<String, String> {
         // Windows runtime classes need COM on this (background) thread.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
         let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
         if w > max || h > max {
             return Err("That area is too big to read. Select a smaller part of the screen.".into());

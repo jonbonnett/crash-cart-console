@@ -103,6 +103,7 @@ impl Console {
             }
             Action::Disconnect => {
                 self.auto_connect = false;
+                self.repeat = None;
                 self.disconnect("Disconnected.");
             }
             _ => {}
@@ -123,12 +124,14 @@ impl Console {
             return;
         }
         if !self.saved_prefs.is_empty() {
-            files::save("one_tap_key", self.repeat_key);
-            files::save("one_tap_every", self.repeat_every);
-            files::save("mouse_hz", self.mouse_hz);
-            files::save("tracking_speed", self.sensitivity);
-            files::save("swap_buttons", self.lefty);
-            files::save("settings_pane", self.settings_tab.name());
+            files::save_many(&[
+                ("one_tap_key", self.repeat_key.to_string()),
+                ("one_tap_every", self.repeat_every.to_string()),
+                ("mouse_hz", self.mouse_hz.to_string()),
+                ("tracking_speed", self.sensitivity.to_string()),
+                ("swap_buttons", self.lefty.to_string()),
+                ("settings_pane", self.settings_tab.name().to_string()),
+            ]);
         }
         self.saved_prefs = now;
     }
