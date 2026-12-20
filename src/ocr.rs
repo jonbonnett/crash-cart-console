@@ -187,7 +187,7 @@ mod imp {
                 }
             };
             // Windows wants blue, green, red, alpha.
-            let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            let bgra: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
             let writer = DataWriter::new()?;
             writer.WriteBytes(&bgra)?;
             let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&writer.DetachBuffer()?, BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
