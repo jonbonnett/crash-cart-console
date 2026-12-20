@@ -98,7 +98,11 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([640.0, 420.0]);
     // Our own icon for the Dock or taskbar while running (otherwise the toolkit shows its
     // default "e").
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/macos/icon.png")) {
+    #[cfg(any(windows, feature = "fluent-preview"))]
+    let icon_bytes: &[u8] = include_bytes!("../packaging/windows/icon.png");
+    #[cfg(not(any(windows, feature = "fluent-preview")))]
+    let icon_bytes: &[u8] = include_bytes!("../packaging/macos/icon.png");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(icon_bytes) {
         viewport = viewport.with_icon(icon);
     }
     // A screenshot run opens without taking focus, so it never gets in the way.

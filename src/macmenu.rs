@@ -37,6 +37,8 @@ pub enum Action {
 #[derive(Clone, PartialEq, Default)]
 pub struct MenuState {
     pub connected: bool,
+    pub openterface: bool,
+    pub drive_on_server: Option<bool>,
     pub fit: bool,
     pub keyboard: bool,
     pub fullscreen: bool,
@@ -62,6 +64,8 @@ mod imp {
         fullscreen: MenuItem,
         locks: [CheckMenuItem; 3],
         server_items: Vec<MenuItem>,
+        auto: MenuItem,
+        drive: MenuItem,
         connect: MenuItem,
         disconnect: MenuItem,
         stop_boot: MenuItem,
@@ -82,6 +86,7 @@ mod imp {
             let copy_text = item("Copy Text from Screen", Action::CopyText, None);
             let ctrl_alt_del = item("Send Ctrl-Alt-Delete", Action::CtrlAltDel, None);
             let win = item("Send Windows Key", Action::WindowsKey, None);
+            let drive = item("Move USB Drive to Server", Action::ToggleDrive, None);
             let auto = item("Auto-Adjust Picture", Action::AutoAdjust, None);
             let replug = item("Reconnect Keyboard and Mouse", Action::ReplugKeyboard, None);
             let connect = item("Connect", Action::Connect, None);
@@ -161,6 +166,7 @@ mod imp {
                 &PredefinedMenuItem::separator(),
                 &boot,
                 &PredefinedMenuItem::separator(),
+                &drive,
                 &auto,
                 &replug,
                 &PredefinedMenuItem::separator(),
@@ -184,7 +190,7 @@ mod imp {
                 c.request_repaint();
             }));
 
-            let mut server_items = vec![ctrl_alt_del, win, auto, replug, type_text, copy_text, snapshot];
+            let mut server_items = vec![ctrl_alt_del, win, replug, type_text, copy_text, snapshot];
             server_items.extend(boot_items);
             Some(MacMenu {
                 _menu: menu,
@@ -195,6 +201,8 @@ mod imp {
                 fullscreen,
                 locks: [caps, num, scroll],
                 server_items,
+                auto,
+                drive,
                 connect,
                 disconnect,
                 stop_boot,
@@ -225,6 +233,13 @@ mod imp {
             for m in &self.server_items {
                 m.set_enabled(s.connected);
             }
+            self.auto.set_enabled(s.connected && !s.openterface);
+            self.drive.set_enabled(s.connected && s.drive_on_server.is_some());
+            self.drive.set_text(if s.drive_on_server == Some(true) {
+                "Move USB Drive to This Mac"
+            } else {
+                "Move USB Drive to Server"
+            });
             for (m, on) in self.locks.iter().zip([s.caps, s.num, s.scroll]) {
                 m.set_enabled(s.connected);
                 m.set_checked(s.connected && on);

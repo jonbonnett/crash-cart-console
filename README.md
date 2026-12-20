@@ -30,12 +30,12 @@ cart needed.
   noise filter, and sharp 1:1 pixels at 100%.
 - **Openterface KVM-Go support.** The KVM-Go (and the older Openterface Mini-KVM) works too,
   with no support files or drivers: see below.
-- **A Mac app** that follows Apple's Human Interface Guidelines: a full menu bar, Settings
-  (⌘,), the system font and colours, and light and dark mode.
-- **A Windows app** that follows Microsoft's Fluent 2 design: a command bar with a "See more"
-  menu, Windows 11-style Settings (Ctrl+,), Segoe UI Variable and Fluent icons, your accent
-  colour, light and dark themes, and F11 for full screen. It's one portable `.exe`: nothing to
-  install.
+- **A Mac app** that follows Apple's [Human Interface Guidelines for macOS](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos):
+  a full menu bar, Settings (⌘,), the system font and colours, and light and dark mode.
+- **A Windows app** that follows Microsoft's Fluent 2 design and [Windows app controls](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/)
+  guidance: a command bar with a "See more" menu, Windows 11-style Settings (Ctrl+,), Segoe UI
+  Variable and Fluent icons, your accent colour, light and dark themes, and F11 for full screen.
+  It's one portable `.exe`: nothing to install.
 
 | Settings (dark) | Settings (light) | On-screen keyboard |
 |---|---|---|

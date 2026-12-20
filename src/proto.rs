@@ -1,5 +1,5 @@
 //! The dongle's protocol and picture format.
-//! Every number is written down in MECHANICS.md.
+//! Every number is written down in `docs/PROTOCOL.md`.
 
 pub const USB_VENDOR: u16 = 0x152A;
 pub const USB_PRODUCT: u16 = 0x8460;

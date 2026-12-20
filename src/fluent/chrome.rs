@@ -1,5 +1,6 @@
-//! The app's chrome on Windows, following Microsoft's Fluent 2 design system as Windows 11
-//! uses it (see `fluent/theme.rs` for colour, type, spacing, shapes and elevation):
+//! The app's chrome on Windows, following Microsoft's Fluent 2 design system and Windows
+//! controls guidance (https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/;
+//! see `fluent/theme.rs` for colour, type, spacing, shapes and elevation):
 //!
 //! - A floating **command bar** over the top of the picture. The commands used most are on the
 //!   bar; the rest are in its "See more" (…) **menu**, as Fluent's CommandBar does. Labels are
@@ -277,6 +278,9 @@ fn radio(ui: &mut Ui, chosen: bool, label: &str) -> Response {
         p.circle_stroke(c, 9.5, Stroke::new(1.0_f32, if enabled { strong_stroke() } else { text_off() }));
     }
     p.galley(Pos2::new(c.x + 18.0, rect.center().y - galley.size().y / 2.0), galley, if enabled { text() } else { text_off() });
+    if resp.has_focus() {
+        focus_ring(p, Rect::from_center_size(c, Vec2::splat(20.0)));
+    }
     resp
 }
 
@@ -401,6 +405,9 @@ fn list_row(ui: &mut Ui, label: &str, chosen: bool) -> Response {
         p.rect_filled(Rect::from_center_size(Pos2::new(rect.min.x + 1.5, rect.center().y), Vec2::new(3.0, 16.0)), Rounding::same(1.5), accent());
     }
     p.text(Pos2::new(rect.min.x + 12.0, rect.center().y), Align2::LEFT_CENTER, label, body(), text());
+    if resp.has_focus() {
+        focus_ring(p, rect.shrink(1.0));
+    }
     resp
 }
 
@@ -411,7 +418,8 @@ fn list_row(ui: &mut Ui, label: &str, chosen: bool) -> Response {
 fn card_row(ui: &mut Ui, name: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let text_w = (ui.available_width() * 0.55).max(220.0);
+        let avail = ui.available_width();
+        let text_w = (avail * 0.55).min((avail - 236.0).max(140.0)).max(140.0);
         // The text's height, measured last frame, so text and control can both be centred.
         let id = ui.id().with(("card-text", name));
         let text_h = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(20.0);
@@ -651,12 +659,18 @@ impl Console {
         self.show_type = false;
     }
 
+    /// Keeps a flyout centred under its button without clipping past either window edge.
+    fn clamp_flyout_x(ctx: &egui::Context, center_x: f32, width: f32) -> f32 {
+        let max_x = (ctx.screen_rect().max.x - width - 8.0).max(8.0);
+        (center_x - width / 2.0).clamp(8.0, max_x)
+    }
+
     /// A flyout under a command bar button. Light dismiss: closes on a click elsewhere or Esc.
     fn flyout(&mut self, ctx: &egui::Context, which: u8, button: &Response, width: f32, add: impl FnOnce(&mut Self, &mut Ui)) {
         if self.popup != which {
             return;
         }
-        let x = (button.rect.center().x - width / 2.0).max(8.0);
+        let x = Self::clamp_flyout_x(ctx, button.rect.center().x, width);
         let r = egui::Area::new(egui::Id::new(("flyout", which)))
             .fixed_pos(Pos2::new(x, button.rect.max.y + 8.0))
             .order(egui::Order::Foreground)
@@ -786,7 +800,9 @@ impl Console {
         }
         let button = self.type_button.unwrap_or(bar);
         let width = 400.0;
-        let x = (button.center().x - width / 2.0).max(8.0);
+        let x = Self::clamp_flyout_x(ctx, button.center().x, width);
+        let can_type = !self.type_text.is_empty() && self.connected();
+        let submit_key = can_type && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let r = egui::Area::new(egui::Id::new("type-box"))
             .fixed_pos(Pos2::new(x, button.max.y + 12.0))
             .order(egui::Order::Foreground)
@@ -821,9 +837,8 @@ impl Console {
                     // Windows puts the primary button first.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cancel = ui.add(push_button("Cancel").min_size(Vec2::new(96.0, 32.0)));
-                        let n = self.type_text.chars().count();
-                        let typed = ui.add_enabled(n > 0 && self.connected(), default_button("Type")).clicked();
-                        if typed {
+                        let typed = ui.add_enabled(can_type, default_button("Type")).on_hover_text("Type text (Ctrl+Enter)").clicked();
+                        if typed || submit_key {
                             let text = std::mem::take(&mut self.type_text);
                             self.type_out(&text, self.type_enter);
                             self.show_type = false;
@@ -846,7 +861,7 @@ impl Console {
         }
         let Some(button) = self.grab_button.filter(|_| self.bar_rect.is_some()) else { return };
         let width = 540.0;
-        let x = (button.center().x - width / 2.0).max(8.0);
+        let x = Self::clamp_flyout_x(ctx, button.center().x, width);
         let r = egui::Area::new(egui::Id::new("text-grab-panel"))
             .fixed_pos(Pos2::new(x, button.max.y + 12.0))
             .order(egui::Order::Foreground)
@@ -998,8 +1013,11 @@ impl Console {
         let about_id = egui::Id::new("settings-about");
         let mut about = ui.ctx().data(|d| d.get_temp::<bool>(about_id).unwrap_or(false));
         let full = ui.available_rect_before_wrap();
-        // Navigation pane.
-        let nav = Rect::from_min_size(full.min, Vec2::new(240.0, full.height()));
+        // Navigation pane (narrows on compact windows so settings cards keep room for controls).
+        let compact = full.width() < 760.0;
+        let nav_w = if compact { 180.0 } else { 240.0 };
+        let pad_x = if compact { 20.0 } else { 36.0 };
+        let nav = Rect::from_min_size(full.min, Vec2::new(nav_w, full.height()));
         let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(nav.shrink2(Vec2::new(8.0, 12.0))).layout(Layout::top_down(Align::Min)));
         pane.spacing_mut().item_spacing.y = 4.0;
         pane.add_space(4.0);
@@ -1036,7 +1054,7 @@ impl Console {
         );
         let mut content = ui.new_child(egui::UiBuilder::new().max_rect(page.shrink2(Vec2::new(1.0, 1.0))).layout(Layout::top_down(Align::Min)));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut content, |ui| {
-            egui::Frame::none().inner_margin(egui::Margin { left: 36.0, right: 36.0, top: 24.0, bottom: 28.0 }).show(ui, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin { left: pad_x, right: pad_x, top: 24.0, bottom: 28.0 }).show(ui, |ui| {
                 // Pages stop growing past 1000 px, as Settings pages do.
                 let w = ui.available_width().min(1000.0);
                 ui.set_max_width(w);
@@ -1116,7 +1134,7 @@ impl Console {
 
     fn settings_picture(&mut self, ui: &mut Ui) {
         if self.openterface() {
-            info_bar(ui, &format!("The {}'s picture is digital (HDMI), so it needs no adjusting.", self.adapter_name()));
+            info_bar(ui, &format!("The {}'s picture is digital, so it needs no adjusting.", self.adapter_name()));
             return;
         }
         let on = self.connected();
@@ -1513,6 +1531,9 @@ fn menu_item(ui: &mut Ui, icon: Option<Glyph>, label: &str, keys: &str, enabled:
     if !keys.is_empty() {
         p.text(Pos2::new(rect.max.x - 12.0, rect.center().y), Align2::RIGHT_CENTER, keys, caption(), if enabled { muted() } else { text_off() });
     }
+    if resp.has_focus() {
+        focus_ring(p, rect.shrink(1.0));
+    }
     resp.clicked()
 }
 
@@ -1558,6 +1579,9 @@ fn nav_item(ui: &mut Ui, g: Glyph, label: &str, selected: bool) -> Response {
     }
     glyph(p, Pos2::new(rect.min.x + 24.0, rect.center().y), g, 16.0, text(), selected);
     p.text(Pos2::new(rect.min.x + 48.0, rect.center().y), Align2::LEFT_CENTER, label, body(), text());
+    if resp.has_focus() {
+        focus_ring(p, rect.shrink(1.0));
+    }
     resp
 }
 

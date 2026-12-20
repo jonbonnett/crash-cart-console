@@ -89,12 +89,12 @@ pub mod ch9329 {
     pub const KEYBOARD: u8 = 0x02;
     pub const MOUSE_ABS: u8 = 0x04;
     pub const MOUSE_REL: u8 = 0x05;
-    /// KVM-Go only (its CH32V208): which side its USB drive (microSD slot) is on.
     /// The chip's settings (50 bytes; its serial speed is bytes 3 to 6, high byte first),
     /// read and written. New settings take effect after a reset.
     pub const GET_CONFIG: u8 = 0x08;
     pub const SET_CONFIG: u8 = 0x09;
     pub const RESET: u8 = 0x0F;
+    /// KVM-Go only (its CH32V208): which side its USB drive (microSD slot) is on.
     pub const DRIVE: u8 = 0x17;
     pub const DRIVE_TO_HOST: u8 = 0x00;
     pub const DRIVE_TO_SERVER: u8 = 0x01;
