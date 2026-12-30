@@ -102,6 +102,11 @@ pub mod ch9329 {
     pub const DRIVE_QUERY: u8 = 0x03;
     /// Absolute mouse positions run from 0 to this, whatever the server's screen size.
     pub const ABS_MAX: u32 = 4095;
+    /// `GET_INFO` reply `data[4]` bit 0: firmware supports extended mouse frames (Back/Forward
+    /// buttons in bits 3..4 and signed horizontal pan in `data[0]`).
+    pub const CAP_MOUSE_EXT: u8 = 0x01;
+    pub const BUTTONS_LEGACY: u8 = 0x07;
+    pub const BUTTONS_EXT: u8 = 0x1F;
 
     pub fn frame(cmd: u8, data: &[u8]) -> Vec<u8> {
         let mut f = Vec::with_capacity(6 + data.len());
@@ -124,16 +129,32 @@ pub mod ch9329 {
         frame(KEYBOARD, &d)
     }
 
-    /// Absolute mouse: buttons (1 left, 2 right, 4 middle), position 0..=4095 each way, and
-    /// the wheel (positive scrolls up).
+    /// Legacy absolute mouse (stock CH9329 / older firmware): `data[0]` is mode `0x02`, buttons
+    /// (1 left, 2 right, 4 middle), position 0..=4095 each way, and the wheel (positive = up).
     pub fn mouse_abs(buttons: u8, x: u16, y: u16, wheel: i8) -> Vec<u8> {
         let (x, y) = (x.min(ABS_MAX as u16).to_le_bytes(), y.min(ABS_MAX as u16).to_le_bytes());
-        frame(MOUSE_ABS, &[0x02, buttons, x[0], x[1], y[0], y[1], wheel as u8])
+        frame(MOUSE_ABS, &[0x02, buttons & BUTTONS_LEGACY, x[0], x[1], y[0], y[1], wheel as u8])
     }
 
-    /// Relative mouse: buttons, a move of -127..=127 each way, and the wheel.
+    /// Extended absolute mouse (Openterface firmware with `CAP_MOUSE_EXT`): `data[0]` carries
+    /// horizontal pan (`hpan`, 0 when idle, positive = pan right) and `buttons` adds Back (`0x08`)
+    /// and Forward (`0x10`). Payload length stays 7 bytes.
+    pub fn mouse_abs_ext(buttons: u8, x: u16, y: u16, wheel: i8, hpan: i8) -> Vec<u8> {
+        let (x, y) = (x.min(ABS_MAX as u16).to_le_bytes(), y.min(ABS_MAX as u16).to_le_bytes());
+        frame(MOUSE_ABS, &[hpan as u8, buttons & BUTTONS_EXT, x[0], x[1], y[0], y[1], wheel as u8])
+    }
+
+    /// Legacy relative mouse (stock CH9329 / older firmware): `data[0]` is mode `0x01`, buttons,
+    /// a move of -127..=127 each way, and the wheel.
     pub fn mouse_rel(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Vec<u8> {
-        frame(MOUSE_REL, &[0x01, buttons, dx as u8, dy as u8, wheel as u8])
+        frame(MOUSE_REL, &[0x01, buttons & BUTTONS_LEGACY, dx as u8, dy as u8, wheel as u8])
+    }
+
+    /// Extended relative mouse (Openterface firmware with `CAP_MOUSE_EXT`): `data[0]` carries
+    /// horizontal pan (`hpan`, 0 when idle, positive = pan right) and `buttons` adds Back (`0x08`)
+    /// and Forward (`0x10`). Payload length stays 5 bytes.
+    pub fn mouse_rel_ext(buttons: u8, dx: i8, dy: i8, wheel: i8, hpan: i8) -> Vec<u8> {
+        frame(MOUSE_REL, &[hpan as u8, buttons & BUTTONS_EXT, dx as u8, dy as u8, wheel as u8])
     }
 
     /// Moves the KVM-Go's USB drive to this computer or the server, or asks where it is
@@ -273,6 +294,14 @@ fn wheel(dz: i32) -> i8 {
     n.clamp(-127, 127) as i8
 }
 
+/// Horizontal pan steps: the app counts 120 per notch, panning right positive; the chip's
+/// extended mouse `data[0]` wants signed notches, right positive.
+fn hpan(dh: i32) -> i8 {
+    let n = dh / 120;
+    let n = if n == 0 && dh != 0 { dh.signum() } else { n };
+    n.clamp(-127, 127) as i8
+}
+
 /// Scales a position on the picture (0..size) to the chip's 0..=4095.
 fn scale(v: i32, size: u32) -> u16 {
     if size <= 1 {
@@ -282,34 +311,54 @@ fn scale(v: i32, size: u32) -> u16 {
     (v * ch9329::ABS_MAX / (size - 1)) as u16
 }
 
+/// Cap on split relative packets emitted from a single mouse flush (up to ±1016 counts).
+const MAX_REL_PACKETS: usize = 8;
+
 /// Turns one of the app's messages into the chip's frames (key and mouse messages only).
 #[cfg(test)]
 fn translate(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
-    translate_at(msg, keys, size, Instant::now())
+    translate_at(msg, keys, size, Instant::now(), false)
 }
 
-fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant) -> Vec<Vec<u8>> {
+#[cfg(test)]
+fn translate_ext(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
+    translate_at(msg, keys, size, Instant::now(), true)
+}
+
+fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant, mouse_ext: bool) -> Vec<Vec<u8>> {
     match msg {
         [b'k', usage, _meta, down, all_up] => keys.apply(*usage, *down != 0, *all_up != 0, now).into_iter().collect(),
-        [b'm', abs, buttons, x0, x1, y0, y1, z0, z1] => {
+        [b'm', abs, buttons, x0, x1, y0, y1, z0, z1] | [b'm', abs, buttons, x0, x1, y0, y1, z0, z1, _, _] => {
             let x = i16::from_be_bytes([*x0, *x1]) as i32;
             let y = i16::from_be_bytes([*y0, *y1]) as i32;
             let w = wheel(i16::from_be_bytes([*z0, *z1]) as i32);
+            let h = if msg.len() >= 11 { hpan(i16::from_be_bytes([msg[9], msg[10]]) as i32) } else { 0 };
             if *abs != 0 {
-                return vec![ch9329::mouse_abs(*buttons, scale(x, size.0), scale(y, size.1), w)];
+                let frame = if mouse_ext {
+                    ch9329::mouse_abs_ext(*buttons, scale(x, size.0), scale(y, size.1), w, h)
+                } else {
+                    ch9329::mouse_abs(*buttons, scale(x, size.0), scale(y, size.1), w)
+                };
+                return vec![frame];
             }
             // Big moves go as several steps of at most 127.
             let (mut dx, mut dy) = (x, y);
             let mut out = Vec::new();
-            let mut w = w;
+            let (mut w, mut h) = (w, h);
             loop {
                 let sx = dx.clamp(-127, 127);
                 let sy = dy.clamp(-127, 127);
-                out.push(ch9329::mouse_rel(*buttons, sx as i8, sy as i8, w));
+                let frame = if mouse_ext {
+                    ch9329::mouse_rel_ext(*buttons, sx as i8, sy as i8, w, h)
+                } else {
+                    ch9329::mouse_rel(*buttons, sx as i8, sy as i8, w)
+                };
+                out.push(frame);
                 w = 0;
+                h = 0;
                 dx -= sx;
                 dy -= sy;
-                if dx == 0 && dy == 0 {
+                if (dx == 0 && dy == 0) || out.len() >= MAX_REL_PACKETS {
                     break out;
                 }
             }
@@ -320,9 +369,15 @@ fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant) -> 
 
 /// Expires due key taps and translates one incoming key or mouse message without losing the
 /// expiry's release report.
-fn expire_and_translate(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant) -> Vec<Vec<u8>> {
+fn expire_and_translate(
+    msg: &[u8],
+    keys: &mut Keys,
+    size: (u32, u32),
+    now: Instant,
+    mouse_ext: bool,
+) -> Vec<Vec<u8>> {
     let mut frames: Vec<Vec<u8>> = keys.expire(now).into_iter().collect();
-    let next = translate_at(msg, keys, size, now);
+    let next = translate_at(msg, keys, size, now, mouse_ext);
     // Avoid sending an identical empty keyboard report twice when "all keys up" lands on the
     // same tick as the last tap expiring.
     if next.len() == 1 && frames.last() == next.first() {
@@ -332,13 +387,14 @@ fn expire_and_translate(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Inst
     frames
 }
 
-/// Merges `next` into `cur` when both are mouse messages with the same mode and button state
-/// and summing their deltas/wheel does not overflow `i16`. Returns `false` if they cannot merge.
+/// Merges `next` into `cur` when both are mouse messages with the same layout, mode and button
+/// state and summing their deltas/scrolls does not overflow `i16`. Returns `false` if they
+/// cannot merge.
 fn merge_mouse_msgs(cur: &mut [u8], next: &[u8]) -> bool {
     if cur.first() != Some(&b'm')
         || cur.len() < 9
         || next.first() != Some(&b'm')
-        || next.len() < 9
+        || next.len() != cur.len()
         || next[1] != cur[1]
         || next[2] != cur[2]
     {
@@ -349,13 +405,26 @@ fn merge_mouse_msgs(cur: &mut [u8], next: &[u8]) -> bool {
     let Ok(z) = i16::try_from(z0 + z1) else {
         return false;
     };
+    let h = if cur.len() >= 11 {
+        let h0 = i16::from_be_bytes([cur[9], cur[10]]) as i32;
+        let h1 = i16::from_be_bytes([next[9], next[10]]) as i32;
+        let Ok(h) = i16::try_from(h0 + h1) else {
+            return false;
+        };
+        Some(h)
+    } else {
+        None
+    };
     if cur[1] != 0 {
-        // Absolute: latest position wins; wheel steps accumulate.
+        // Absolute: latest position wins; scroll steps accumulate.
         cur[3..7].copy_from_slice(&next[3..7]);
         cur[7..9].copy_from_slice(&z.to_be_bytes());
+        if let Some(h) = h {
+            cur[9..11].copy_from_slice(&h.to_be_bytes());
+        }
         true
     } else {
-        // Relative: accumulate dx, dy and wheel without overflowing i16.
+        // Relative: accumulate dx, dy and scrolls without overflowing i16.
         let x0 = i16::from_be_bytes([cur[3], cur[4]]) as i32;
         let y0 = i16::from_be_bytes([cur[5], cur[6]]) as i32;
         let x1 = i16::from_be_bytes([next[3], next[4]]) as i32;
@@ -366,13 +435,23 @@ fn merge_mouse_msgs(cur: &mut [u8], next: &[u8]) -> bool {
         cur[3..5].copy_from_slice(&x.to_be_bytes());
         cur[5..7].copy_from_slice(&y.to_be_bytes());
         cur[7..9].copy_from_slice(&z.to_be_bytes());
+        if let Some(h) = h {
+            cur[9..11].copy_from_slice(&h.to_be_bytes());
+        }
         true
     }
 }
 
-/// True when `msg` is a pure pointer move (same button state as last sent, no wheel scroll).
-fn is_pure_mouse_move(msg: &[u8], last_buttons: u8) -> bool {
-    msg.first() == Some(&b'm') && msg.len() >= 9 && msg[2] == last_buttons && msg[7] == 0 && msg[8] == 0
+/// True when `msg` is a pure pointer move (same effective button state as last sent, no wheel
+/// or horizontal pan scroll).
+fn is_pure_mouse_move(msg: &[u8], last_buttons: u8, mouse_ext: bool) -> bool {
+    if msg.first() != Some(&b'm') || msg.len() < 9 {
+        return false;
+    }
+    let mask = if mouse_ext { ch9329::BUTTONS_EXT } else { ch9329::BUTTONS_LEGACY };
+    let no_vscroll = msg[7] == 0 && msg[8] == 0;
+    let no_hpan = !mouse_ext || msg.len() < 11 || (msg[9] == 0 && msg[10] == 0);
+    (msg[2] & mask) == (last_buttons & mask) && no_vscroll && no_hpan
 }
 
 /// Combines back-to-back mouse moves already waiting in `rx` that share the same mode and
@@ -401,6 +480,16 @@ struct ChipInfo {
     /// Plugged into the server (its USB side is up).
     server_connected: bool,
     leds: u8,
+    /// Firmware version reported in `GET_INFO` `data[3]` (0 on stock CH9329).
+    fw_version: u8,
+    /// Capability bitmap reported in `GET_INFO` `data[4]` (bit 0 = `CAP_MOUSE_EXT`).
+    capabilities: u8,
+}
+
+impl ChipInfo {
+    fn mouse_ext(&self) -> bool {
+        self.capabilities & ch9329::CAP_MOUSE_EXT != 0
+    }
 }
 
 /// Finds the chip's serial port (on a Mac, its "callout" device, /dev/cu.*).
@@ -773,14 +862,17 @@ fn with_baud(config: &[u8], baud: u32) -> Option<Vec<u8>> {
     Some(c)
 }
 
-/// Info reply: chip version, whether the server side is connected, then the keyboard lights
-/// (bit 0 Num Lock, bit 1 Caps Lock, bit 2 Scroll Lock: the same bits the dongle uses).
+/// Info reply (`GET_INFO` `0x01` or unsolicited `0x81` push): chip/board version, whether the
+/// server side is connected, keyboard lights (bit 0 Num Lock, bit 1 Caps Lock, bit 2 Scroll Lock),
+/// firmware version (`data[3]`), and capability bitmap (`data[4]`, bit 0 = `CAP_MOUSE_EXT`).
 fn read_info(info: &mut ChipInfo, d: &[u8]) {
     if d.len() >= 3 {
         info.answered = true;
         info.version = d[0];
         info.server_connected = d[1] != 0;
         info.leds = d[2] & 7;
+        info.fw_version = d.get(3).copied().unwrap_or(0);
+        info.capabilities = d.get(4).copied().unwrap_or(0);
     }
 }
 
@@ -800,10 +892,12 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
             Ok((p, info, baud, moved)) => {
                 let quiet = if info.answered { "" } else { " (not answering yet)" };
                 let moved = if moved { ", moved up from its factory 9600" } else { "" };
+                let ext = if info.mouse_ext() { ", extended mouse" } else { "" };
+                let fw = if info.fw_version > 0 { format!(", fw v{}", info.fw_version) } else { String::new() };
                 *chip.lock().unwrap() = info;
                 port = Some(p);
                 port_baud = baud;
-                format!("keyboard and mouse on {name} at {baud} baud{moved}{quiet}")
+                format!("keyboard and mouse on {name} at {baud} baud{moved}{fw}{ext}{quiet}")
             }
             Err(e) => format!("couldn't open the keyboard and mouse port {name}: {e}"),
         },
@@ -860,10 +954,12 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                             {
                                 mouse_acks.notify();
                             } else if cmd == ch9329::GET_INFO | 0x80 {
+                                // Handles both solicited GET_INFO replies and unsolicited 0x81
+                                // connection-status pushes from newer KVM-Go firmware.
                                 let mut c = chip.lock().unwrap();
-                                let before = c.leds;
+                                let before = (c.leds, c.server_connected, c.capabilities);
                                 read_info(&mut c, &data);
-                                if c.leds != before {
+                                if (c.leds, c.server_connected, c.capabilities) != before {
                                     wake();
                                 }
                             } else if cmd == ch9329::DRIVE | 0x80 {
@@ -897,6 +993,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
             // A tap counts from when the chip has the whole report.
             let mut keys = Keys { hold: TAP_HOLD + wire_time(14, port_baud), ..Default::default() };
             let mut state = WriterState::default();
+            let mut prev_mouse_ext = chip.lock().unwrap().mouse_ext();
             let mut last_info = Instant::now() - Duration::from_secs(10);
             let mut last_drive = Instant::now() - Duration::from_secs(10);
             let mut pending_move: Option<Vec<u8>> = None;
@@ -933,7 +1030,11 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                         }
                     }
                 };
-                if is_pure_mouse_move(&msg, state.last_mouse_buttons) {
+                let (answered, mouse_ext) = {
+                    let c = chip.lock().unwrap();
+                    (c.answered, c.mouse_ext())
+                };
+                if is_pure_mouse_move(&msg, state.last_mouse_buttons, mouse_ext) {
                     let (merged, next) = coalesce_mouse(msg, &rx);
                     if let Some(n) = next {
                         stashed.push_back(n);
@@ -975,16 +1076,28 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     }
                 }
                 let now = Instant::now();
-                let mut frames = match msg.first().copied() {
-                    Some(b'k') | Some(b'm') => expire_and_translate(&msg, &mut keys, video.size(), now),
-                    _ => keys.expire(now).into_iter().collect(),
-                };
+                let mut frames = Vec::new();
+                // If extended mouse capability drops while Back/Forward were held, release them
+                // using the extended layout before switching to legacy framing.
+                if prev_mouse_ext && !mouse_ext && (state.last_mouse_buttons & !ch9329::BUTTONS_LEGACY) != 0 {
+                    let kept = state.last_mouse_buttons & ch9329::BUTTONS_LEGACY;
+                    frames.push(ch9329::mouse_rel_ext(kept, 0, 0, 0, 0));
+                }
+                prev_mouse_ext = mouse_ext;
+                match msg.first().copied() {
+                    Some(b'k') | Some(b'm') => frames.extend(expire_and_translate(&msg, &mut keys, video.size(), now, mouse_ext)),
+                    _ => frames.extend(keys.expire(now)),
+                }
                 match msg.first().copied() {
                     Some(b'k') | Some(b'm') => {}
                     // Re-attach the keyboard and mouse: let go of everything.
                     Some(b'h') => {
                         frames.push(keys.clear());
-                        frames.push(ch9329::mouse_rel(0, 0, 0, 0));
+                        frames.push(if mouse_ext {
+                            ch9329::mouse_rel_ext(0, 0, 0, 0, 0)
+                        } else {
+                            ch9329::mouse_rel(0, 0, 0, 0)
+                        });
                     }
                     Some(b's') => {
                         // Ask the chip again now and then; its reply updates the next status.
@@ -1019,8 +1132,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     _ => {} // the dongle's FPGA, firmware, phase and so on: nothing to do here
                 }
                 if let Some(p) = &mut port {
-                    let answered = chip.lock().unwrap().answered;
-                    if let Err(e) = write_frames(p, frames, &key_acks, &mouse_acks, answered, &mut state, port_baud) {
+                    if let Err(e) = write_frames(p, frames, &key_acks, &mouse_acks, answered, mouse_ext, &mut state, port_baud) {
                         gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
                         return;
                     }
@@ -1085,10 +1197,10 @@ const KEY_TRIES: usize = 3;
 /// the chip's HID IN buffer.
 const MIN_MOUSE_FRAME_GAP: Duration = Duration::from_millis(8);
 
-/// Minimum interval between pure pointer moves (~50 Hz at 115200 baud, ~30 Hz at 9600) so the
+/// Minimum interval between pure pointer moves (~60 Hz at 115200 baud, ~30 Hz at 9600) so the
 /// CH32V208 / CH9329 chip is never overrun.
 fn mouse_move_gap(baud: u32) -> Duration {
-    if baud >= BAUD { Duration::from_millis(20) } else { Duration::from_millis(33) }
+    if baud >= BAUD { Duration::from_millis(16) } else { Duration::from_millis(33) }
 }
 
 /// Wheel byte inside a CH9329 absolute (`0x04`) or relative (`0x05`) mouse frame.
@@ -1100,16 +1212,18 @@ fn frame_wheel(f: &[u8]) -> u8 {
     }
 }
 
-/// Writes the chip's frames in order. Keyboard reports and mouse button/wheel changes wait for
+/// Writes the chip's frames in order. Keyboard reports and mouse button/scroll changes wait for
 /// the chip's ACK and retry up to `KEY_TRIES` times if missed; pure mouse moves wait once for
 /// an ACK (flow-controlling to the chip without retrying stale positions). A chip that stops
 /// answering (8 reports in a row) is no longer waited on.
+#[allow(clippy::too_many_arguments)]
 fn write_frames<W: Write + ?Sized>(
     p: &mut W,
     frames: Vec<Vec<u8>>,
     key_acks: &AckSignal,
     mouse_acks: &AckSignal,
     answered: bool,
+    mouse_ext: bool,
     state: &mut WriterState,
     baud: u32,
 ) -> std::io::Result<()> {
@@ -1135,7 +1249,8 @@ fn write_frames<W: Write + ?Sized>(
         } else if matches!(cmd, Some(ch9329::MOUSE_ABS | ch9329::MOUSE_REL)) {
             let buttons = f.get(6).copied().unwrap_or(0);
             let wheel = frame_wheel(&f);
-            let important = buttons != state.last_mouse_buttons || wheel != 0;
+            let hpan = if mouse_ext { f.get(5).copied().unwrap_or(0) } else { 0 };
+            let important = buttons != state.last_mouse_buttons || wheel != 0 || hpan != 0;
             if let Some(last) = state.last_mouse_at {
                 if let Some(gap) = MIN_MOUSE_FRAME_GAP.checked_sub(last.elapsed()) {
                     thread::sleep(gap);
@@ -1205,7 +1320,15 @@ fn details(model: &str, video: &VideoState, chip: &ChipInfo) -> Vec<(String, Str
         rows.push(("Capture".into(), format!("{w} × {h} at up to {:.0} fps", video.rate())));
     }
     if chip.answered {
-        rows.push(("Keyboard chip".into(), format!("version {:#04x}", chip.version)));
+        let chip_ver = if chip.fw_version > 0 {
+            format!("version {:#04x} (firmware v{})", chip.version, chip.fw_version)
+        } else {
+            format!("version {:#04x}", chip.version)
+        };
+        rows.push(("Keyboard chip".into(), chip_ver));
+        if chip.mouse_ext() {
+            rows.push(("Mouse protocol".into(), "extended (5-button, horizontal scroll)".into()));
+        }
         rows.push(("Server USB".into(), if chip.server_connected { "connected" } else { "not connected" }.into()));
     } else {
         rows.push(("Keyboard chip".into(), "not answering".into()));
@@ -1428,7 +1551,7 @@ mod tests {
         chip.drop = 1;
         let mut state = WriterState::default();
         let frames = Keys::default().apply(DOWN_ARROW, true, false, Instant::now()).into_iter().collect();
-        write_frames(&mut chip, frames, &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, frames, &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         assert_eq!(chip.log.len(), 2, "press, press again");
         assert_eq!(chip.log[0].1, chip.log[1].1);
         assert_eq!(state.key_unanswered, 0);
@@ -1442,12 +1565,12 @@ mod tests {
         chip.mute = true;
         let mut state = WriterState { key_unanswered: 7, ..Default::default() };
         let press = || Keys::default().apply(DOWN_ARROW, true, false, Instant::now()).into_iter().collect::<Vec<_>>();
-        write_frames(&mut chip, press(), &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, press(), &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         // Three tries for the press, all unanswered: that's eight reports in a row...
         assert_eq!(state.key_unanswered, 8);
         let n = chip.log.len();
         let started = Instant::now();
-        write_frames(&mut chip, press(), &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, press(), &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         // ...and from then on each report goes once, without waiting.
         assert_eq!(chip.log.len(), n + 1);
         assert!(started.elapsed() < Duration::from_millis(30));
@@ -1465,7 +1588,7 @@ mod tests {
         let started = Instant::now();
         for m in [proto::key_msg(0x04, true, false), proto::key_msg(0x05, true, false), proto::mouse_msg(false, 0, 5, 5, 0)] {
             let frames = translate(&m, &mut keys, (1920, 1080));
-            write_frames(&mut chip, frames, &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+            write_frames(&mut chip, frames, &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         }
         assert_eq!(chip.log.len(), 3);
         assert!(started.elapsed() < Duration::from_millis(20), "took {:?}", started.elapsed());
@@ -1507,22 +1630,33 @@ mod tests {
 
         // A missed pure move is sent once (never stalls retrying a stale position).
         chip.drop = 1;
-        write_frames(&mut chip, vec![ch9329::mouse_abs(0, 100, 200, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, vec![ch9329::mouse_abs(0, 100, 200, 0)], &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         assert_eq!(chip.log.len(), 1);
         assert_eq!(state.mouse_unanswered, 1);
 
         // A missed click (button changed 0 -> 1) is retried until ACKed.
         chip.drop = 1;
-        write_frames(&mut chip, vec![ch9329::mouse_abs(1, 100, 200, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, vec![ch9329::mouse_abs(1, 100, 200, 0)], &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         assert_eq!(chip.log.len(), 3, "move + dropped click + retried click");
         assert_eq!(chip.log[1].1, chip.log[2].1);
         assert_eq!(state.mouse_unanswered, 0);
         assert_eq!(state.last_mouse_buttons, 1);
 
-        // Pure move detection distinguishes moves from button changes and wheel scrolls.
-        assert!(is_pure_mouse_move(&proto::mouse_msg(true, 1, 50, 60, 0), 1));
-        assert!(!is_pure_mouse_move(&proto::mouse_msg(true, 0, 50, 60, 0), 1));
-        assert!(!is_pure_mouse_move(&proto::mouse_msg(true, 1, 50, 60, -120), 1));
+        // Extended horizontal pan also retries when missed.
+        chip.drop = 1;
+        write_frames(&mut chip, vec![ch9329::mouse_abs_ext(1, 100, 200, 0, 2)], &key_acks, &mouse_acks, true, true, &mut state, BAUD).unwrap();
+        assert_eq!(chip.log.len(), 5, "dropped hpan + retried hpan");
+        assert_eq!(chip.log[3].1, chip.log[4].1);
+
+        // Pure move detection distinguishes moves from button changes and vertical/horizontal scrolls.
+        assert!(is_pure_mouse_move(&proto::mouse_msg(true, 1, 50, 60, 0), 1, false));
+        assert!(!is_pure_mouse_move(&proto::mouse_msg(true, 0, 50, 60, 0), 1, false));
+        assert!(!is_pure_mouse_move(&proto::mouse_msg(true, 1, 50, 60, -120), 1, false));
+        assert!(is_pure_mouse_move(&proto::mouse_msg_ext(true, 0x08, 50, 60, 0, 0), 0x08, true));
+        assert!(!is_pure_mouse_move(&proto::mouse_msg_ext(true, 0x08, 50, 60, 0, 120), 0x08, true));
+        assert!(!is_pure_mouse_move(&proto::mouse_msg_ext(true, 0x10, 50, 60, 0, 0), 0x08, true));
+        // On legacy firmware, side-button bits and hpan are ignored so they stay a pure move.
+        assert!(is_pure_mouse_move(&proto::mouse_msg_ext(true, 0x08, 50, 60, 0, 120), 0, false));
     }
 
     #[test]
@@ -1532,11 +1666,11 @@ mod tests {
         let mut chip = FakeChip::new(&key_acks, &mouse_acks);
         chip.mute = true;
         let mut state = WriterState { mouse_unanswered: 7, ..Default::default() };
-        write_frames(&mut chip, vec![ch9329::mouse_rel(0, 1, 1, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, vec![ch9329::mouse_rel(0, 1, 1, 0)], &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         assert_eq!(state.mouse_unanswered, 8);
         state.last_mouse_at = None;
         let started = Instant::now();
-        write_frames(&mut chip, vec![ch9329::mouse_rel(1, 0, 0, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        write_frames(&mut chip, vec![ch9329::mouse_rel(1, 0, 0, 0)], &key_acks, &mouse_acks, true, false, &mut state, BAUD).unwrap();
         assert_eq!(chip.log.len(), 2);
         assert!(started.elapsed() < Duration::from_millis(20));
     }
@@ -1545,21 +1679,21 @@ mod tests {
     fn expiring_tap_is_not_dropped_by_concurrent_mouse_or_key_up() {
         let t = Instant::now();
         let mut keys = Keys::default();
-        assert_eq!(expire_and_translate(&proto::key_msg(0x04, true, false), &mut keys, (1920, 1080), t).len(), 1);
+        assert_eq!(expire_and_translate(&proto::key_msg(0x04, true, false), &mut keys, (1920, 1080), t, false).len(), 1);
         // Mouse move arriving right when the tap expires must send the key-up report AND the mouse move.
-        let frames = expire_and_translate(&proto::mouse_msg(false, 0, 5, 0, 0), &mut keys, (1920, 1080), t + TAP_HOLD);
+        let frames = expire_and_translate(&proto::mouse_msg(false, 0, 5, 0, 0), &mut keys, (1920, 1080), t + TAP_HOLD, false);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], ch9329::keyboard(0, &[]));
         assert_eq!(frames[1][3], ch9329::MOUSE_REL);
 
         // An ignored key-up arriving right when the tap expires must still send the expiry's key-up report.
-        expire_and_translate(&proto::key_msg(0x05, true, false), &mut keys, (1920, 1080), t);
-        let frames = expire_and_translate(&proto::key_msg(0x05, false, false), &mut keys, (1920, 1080), t + TAP_HOLD);
+        expire_and_translate(&proto::key_msg(0x05, true, false), &mut keys, (1920, 1080), t, false);
+        let frames = expire_and_translate(&proto::key_msg(0x05, false, false), &mut keys, (1920, 1080), t + TAP_HOLD, false);
         assert_eq!(frames, vec![ch9329::keyboard(0, &[])]);
 
         // Re-pressing the same key at expiry sends the release first, then the fresh press.
-        expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t);
-        let frames = expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t + TAP_HOLD);
+        expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t, false);
+        let frames = expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t + TAP_HOLD, false);
         assert_eq!(frames, vec![ch9329::keyboard(0, &[]), ch9329::keyboard(0, &[0x06])]);
     }
 
@@ -1576,6 +1710,13 @@ mod tests {
         let (merged, stashed) = coalesce_mouse(first, &rx);
         assert_eq!(merged, proto::mouse_msg(true, 0, 100, 200, -240));
         assert_eq!(stashed, Some(click));
+
+        // Extended 11-byte moves also accumulate horizontal pan.
+        let first = proto::mouse_msg_ext(true, 0x08, 10, 20, 0, 120);
+        tx.send(proto::mouse_msg_ext(true, 0x08, 30, 40, -120, 120)).unwrap();
+        let (merged, stashed) = coalesce_mouse(first, &rx);
+        assert_eq!(merged, proto::mouse_msg_ext(true, 0x08, 30, 40, -120, 240));
+        assert!(stashed.is_none());
 
         // Relative moves sum dx, dy and wheel, stopping before a key press.
         let first = proto::mouse_msg(false, 0, 5, -3, 0);
@@ -1597,6 +1738,42 @@ mod tests {
         // Non-mouse messages are left untouched.
         let k = proto::key_msg(0x04, true, false);
         assert_eq!(coalesce_mouse(k.clone(), &rx), (k, None));
+    }
+
+    #[test]
+    fn newer_firmware_get_info_and_extended_mouse_frames() {
+        // Real newer KVM-Go GET_INFO reply: board=0x01, target=0x01, leds=0x01, fw=v6, cap=CAP_MOUSE_EXT.
+        let mut info = ChipInfo::default();
+        read_info(&mut info, &[0x01, 0x01, 0x01, 0x06, 0x01, 0x00, 0x00, 0x00]);
+        assert!(info.answered && info.server_connected && info.mouse_ext());
+        assert_eq!((info.version, info.leds, info.fw_version), (0x01, 0x01, 6));
+
+        // Legacy/short GET_INFO reply leaves mouse_ext disabled.
+        let mut legacy = ChipInfo::default();
+        read_info(&mut legacy, &[0x38, 0x01, 0x00]);
+        assert!(legacy.answered && !legacy.mouse_ext());
+        assert_eq!(legacy.fw_version, 0);
+
+        let mut k = Keys::default();
+        // Extended absolute move with no pan MUST send data[0] = 0x00 (never legacy 0x02) and keep
+        // Back (0x08) / Forward (0x10) bits in data[1].
+        let f = translate_ext(&proto::mouse_msg_ext(true, 0x19, 1919, 1079, 0, 0), &mut k, (1920, 1080));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].len(), 13);
+        assert_eq!(&f[0][3..12], &[0x04, 0x07, 0x00, 0x19, 0xFF, 0x0F, 0xFF, 0x0F, 0x00]);
+
+        // Extended absolute frame with horizontal pan right (+240 -> +2) and left (-120 -> -1).
+        let f = translate_ext(&proto::mouse_msg_ext(true, 0, 0, 0, 0, 240), &mut k, (1920, 1080));
+        assert_eq!(f[0][5], 2u8);
+        let f = translate_ext(&proto::mouse_msg_ext(false, 0x08, 200, 0, 0, -120), &mut k, (1920, 1080));
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].len(), 11);
+        assert_eq!(&f[0][3..10], &[0x05, 0x05, (-1i8) as u8, 0x08, 127, 0, 0]);
+        assert_eq!(&f[1][3..10], &[0x05, 0x05, 0x00, 0x08, 73, 0, 0], "hpan only sent on first split step");
+
+        // Legacy firmware receives mode byte 0x02/0x01 and masks buttons to Left/Right/Middle.
+        let f = translate(&proto::mouse_msg_ext(true, 0x19, 0, 0, 0, 240), &mut k, (1920, 1080));
+        assert_eq!(&f[0][5..7], &[0x02, 0x01]);
     }
 
 }
