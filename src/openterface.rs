@@ -19,7 +19,7 @@ use crate::proto::{self, Status, TileDecoder};
 use crate::usbdev::{DevEvent, Dongle, Kind, Waker};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -331,6 +331,46 @@ fn expire_and_translate(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Inst
     frames
 }
 
+/// Combines back-to-back mouse moves already waiting in `rx` that share the same mode and
+/// button state, keeping the newest absolute position or summing relative deltas and wheel
+/// steps. Stops at the first non-mouse or button-changing message and returns it as `stashed`
+/// so ordering relative to clicks, keys and commands is never altered.
+fn coalesce_mouse(mut cur: Vec<u8>, rx: &Receiver<Vec<u8>>) -> (Vec<u8>, Option<Vec<u8>>) {
+    if cur.first() != Some(&b'm') || cur.len() < 9 {
+        return (cur, None);
+    }
+    loop {
+        let Ok(next) = rx.try_recv() else {
+            return (cur, None);
+        };
+        if next.first() != Some(&b'm') || next.len() < 9 || next[1] != cur[1] || next[2] != cur[2] {
+            return (cur, Some(next));
+        }
+        let z0 = i16::from_be_bytes([cur[7], cur[8]]) as i32;
+        let z1 = i16::from_be_bytes([next[7], next[8]]) as i32;
+        let Ok(z) = i16::try_from(z0 + z1) else {
+            return (cur, Some(next));
+        };
+        if cur[1] != 0 {
+            // Absolute: latest position wins; wheel steps accumulate.
+            cur[3..7].copy_from_slice(&next[3..7]);
+            cur[7..9].copy_from_slice(&z.to_be_bytes());
+        } else {
+            // Relative: accumulate dx, dy and wheel without overflowing i16.
+            let x0 = i16::from_be_bytes([cur[3], cur[4]]) as i32;
+            let y0 = i16::from_be_bytes([cur[5], cur[6]]) as i32;
+            let x1 = i16::from_be_bytes([next[3], next[4]]) as i32;
+            let y1 = i16::from_be_bytes([next[5], next[6]]) as i32;
+            let (Ok(x), Ok(y)) = (i16::try_from(x0 + x1), i16::try_from(y0 + y1)) else {
+                return (cur, Some(next));
+            };
+            cur[3..5].copy_from_slice(&x.to_be_bytes());
+            cur[5..7].copy_from_slice(&y.to_be_bytes());
+            cur[7..9].copy_from_slice(&z.to_be_bytes());
+        }
+    }
+}
+
 /// What the keyboard-and-mouse chip last said about itself.
 #[derive(Default, Clone)]
 struct ChipInfo {
@@ -353,7 +393,258 @@ fn find_port(id: (u16, u16)) -> Option<String> {
     names.into_iter().next()
 }
 
-type Port = Box<dyn serialport::SerialPort>;
+#[cfg(not(windows))]
+struct Port(Box<dyn serialport::SerialPort>);
+
+#[cfg(not(windows))]
+impl Port {
+    fn open(name: &str, baud: u32, timeout: Duration) -> std::io::Result<Self> {
+        serialport::new(name, baud)
+            .timeout(timeout)
+            .open()
+            .map(Port)
+            .map_err(std::io::Error::from)
+    }
+    fn set_dtr(&mut self) {
+        let _ = self.0.write_data_terminal_ready(true);
+    }
+    fn clear(&mut self) {
+        let _ = self.0.clear(serialport::ClearBuffer::All);
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Port).map_err(std::io::Error::from)
+    }
+}
+
+#[cfg(not(windows))]
+impl Read for Port {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(not(windows))]
+impl Write for Port {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Windows full-duplex serial port opened with `FILE_FLAG_OVERLAPPED`.
+///
+/// `serialport::COMPort` opens COM ports synchronously and `try_clone()` duplicates that same
+/// synchronous kernel file object, which serializes `ReadFile` and `WriteFile` in the Windows
+/// I/O manager: a reader waiting on its 100 ms read timeout stalls every keyboard and mouse
+/// write behind it. Opening with `FILE_FLAG_OVERLAPPED` and separate per-direction events lets
+/// reads and writes run concurrently without blocking each other.
+#[cfg(windows)]
+mod winport {
+    use std::io::{self, Read, Write};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use windows_sys::Win32::Devices::Communication::{
+        EscapeCommFunction, GetCommState, PurgeComm, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY,
+        ONESTOPBIT, PURGE_RXCLEAR, PURGE_TXCLEAR, SETDTR,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        TRUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    struct RawHandle(HANDLE);
+    unsafe impl Send for RawHandle {}
+    unsafe impl Sync for RawHandle {}
+    impl Drop for RawHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CancelIoEx(self.0, std::ptr::null());
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct Event(HANDLE);
+    unsafe impl Send for Event {}
+    impl Event {
+        fn new() -> io::Result<Self> {
+            let h = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+            if h.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Event(h))
+            }
+        }
+    }
+    impl Drop for Event {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub struct Port {
+        h: Arc<RawHandle>,
+        read_ev: Event,
+        write_ev: Event,
+        timeout_ms: u32,
+    }
+
+    impl Port {
+        pub fn open(name: &str, baud: u32, timeout: Duration) -> io::Result<Self> {
+            let full = if name.starts_with(r"\\.\") { name.to_string() } else { format!(r"\\.\{name}") };
+            let wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let h = Arc::new(RawHandle(raw));
+            let timeout_ms = timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+            unsafe {
+                let mut dcb: DCB = std::mem::zeroed();
+                dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+                if GetCommState(h.0, &mut dcb) == FALSE {
+                    return Err(io::Error::last_os_error());
+                }
+                dcb.BaudRate = baud;
+                dcb.ByteSize = 8;
+                dcb.Parity = NOPARITY;
+                dcb.StopBits = ONESTOPBIT;
+                // fBinary = 1, fDtrControl = ENABLE (bit 4); parity, flow control and abort-on-error off.
+                dcb._bitfield = 1 | (1 << 4);
+                if SetCommState(h.0, &dcb) == FALSE {
+                    return Err(io::Error::last_os_error());
+                }
+                // Return immediately once any byte arrives; otherwise complete after timeout_ms.
+                let timeouts = COMMTIMEOUTS {
+                    ReadIntervalTimeout: u32::MAX,
+                    ReadTotalTimeoutMultiplier: u32::MAX,
+                    ReadTotalTimeoutConstant: timeout_ms,
+                    WriteTotalTimeoutMultiplier: 0,
+                    WriteTotalTimeoutConstant: 1000,
+                };
+                if SetCommTimeouts(h.0, &timeouts) == FALSE {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(Port { h, read_ev: Event::new()?, write_ev: Event::new()?, timeout_ms })
+        }
+
+        pub fn set_dtr(&mut self) {
+            unsafe { EscapeCommFunction(self.h.0, SETDTR) };
+        }
+
+        pub fn clear(&mut self) {
+            unsafe { PurgeComm(self.h.0, PURGE_RXCLEAR | PURGE_TXCLEAR) };
+        }
+
+        pub fn try_clone(&self) -> io::Result<Self> {
+            Ok(Port {
+                h: self.h.clone(),
+                read_ev: Event::new()?,
+                write_ev: Event::new()?,
+                timeout_ms: self.timeout_ms,
+            })
+        }
+    }
+
+    impl Read for Port {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            unsafe {
+                ResetEvent(self.read_ev.0);
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = self.read_ev.0;
+                let ok = ReadFile(self.h.0, buf.as_mut_ptr(), len, std::ptr::null_mut(), &mut ov);
+                if ok == FALSE {
+                    let err = GetLastError();
+                    if err != ERROR_IO_PENDING {
+                        return Err(io::Error::from_raw_os_error(err as i32));
+                    }
+                    if WaitForSingleObject(self.read_ev.0, self.timeout_ms.saturating_add(250)) != WAIT_OBJECT_0 {
+                        CancelIoEx(self.h.0, &ov);
+                        let mut ignored = 0u32;
+                        let _ = GetOverlappedResult(self.h.0, &ov, &mut ignored, TRUE);
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "serial read timed out"));
+                    }
+                }
+                let mut n = 0u32;
+                if GetOverlappedResult(self.h.0, &ov, &mut n, TRUE) == FALSE {
+                    return Err(io::Error::last_os_error());
+                }
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "serial read timed out"));
+                }
+                Ok(n as usize)
+            }
+        }
+    }
+
+    impl Write for Port {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            unsafe {
+                ResetEvent(self.write_ev.0);
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = self.write_ev.0;
+                let ok = WriteFile(self.h.0, buf.as_ptr(), len, std::ptr::null_mut(), &mut ov);
+                if ok == FALSE {
+                    let err = GetLastError();
+                    if err != ERROR_IO_PENDING {
+                        return Err(io::Error::from_raw_os_error(err as i32));
+                    }
+                    if WaitForSingleObject(self.write_ev.0, 1500) != WAIT_OBJECT_0 {
+                        CancelIoEx(self.h.0, &ov);
+                        let mut ignored = 0u32;
+                        let _ = GetOverlappedResult(self.h.0, &ov, &mut ignored, TRUE);
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "serial write timed out"));
+                    }
+                }
+                let mut n = 0u32;
+                if GetOverlappedResult(self.h.0, &ov, &mut n, TRUE) == FALSE {
+                    return Err(io::Error::last_os_error());
+                }
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "serial write timed out"));
+                }
+                Ok(n as usize)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if unsafe { FlushFileBuffers(self.h.0) } == FALSE {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use winport::Port;
 
 /// Opens the chip's port and checks it answers, at its normal speed or else its factory one.
 /// A chip still at its factory 9600 baud is moved to 115200 (it keeps that), so each key
@@ -381,19 +672,20 @@ fn open_port(name: &str) -> Result<(Port, ChipInfo, u32, bool), String> {
         }
     }
     // Keep it at the normal speed anyway: the server may only be powering it up.
-    serialport::new(name, BAUD)
-        .timeout(Duration::from_millis(100))
-        .open()
-        .map(|p| (p, ChipInfo::default(), BAUD, false))
+    Port::open(name, BAUD, Duration::from_millis(100))
+        .map(|mut p| {
+            p.set_dtr();
+            (p, ChipInfo::default(), BAUD, false)
+        })
         .map_err(|e| format!("{e} ({last})"))
 }
 
 /// Opens the port at `baud` and asks the chip who it is. `Ok(None)`: it opened, but the chip
 /// didn't answer.
 fn probe(name: &str, baud: u32) -> Result<Option<(Port, ChipInfo)>, String> {
-    let mut port = serialport::new(name, baud).timeout(Duration::from_millis(100)).open().map_err(|e| e.to_string())?;
-    let _ = port.write_data_terminal_ready(true);
-    let _ = port.clear(serialport::ClearBuffer::All);
+    let mut port = Port::open(name, baud, Duration::from_millis(100)).map_err(|e| e.to_string())?;
+    port.set_dtr();
+    port.clear();
     Ok(ask(&mut port, ch9329::GET_INFO, &[], Duration::from_millis(400)).map(|d| {
         let mut info = ChipInfo::default();
         read_info(&mut info, &d);
@@ -579,15 +871,23 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
             let mut unanswered = 0u32;
             let mut last_info = Instant::now() - Duration::from_secs(10);
             let mut last_drive = Instant::now() - Duration::from_secs(10);
+            let mut stashed: Option<Vec<u8>> = None;
             while alive.load(Ordering::SeqCst) {
-                // Wait for the next message, or until a tap is due to be let go.
-                let idle = Duration::from_millis(250);
-                let wait = keys.next_due().map_or(idle, |t| t.saturating_duration_since(Instant::now()).min(idle));
-                let msg = match rx.recv_timeout(wait) {
-                    Ok(m) => m,
-                    Err(RecvTimeoutError::Timeout) => Vec::new(),
-                    Err(RecvTimeoutError::Disconnected) => break,
+                let msg = match stashed.take() {
+                    Some(m) => m,
+                    None => {
+                        // Wait for the next message, or until a tap is due to be let go.
+                        let idle = Duration::from_millis(250);
+                        let wait = keys.next_due().map_or(idle, |t| t.saturating_duration_since(Instant::now()).min(idle));
+                        match rx.recv_timeout(wait) {
+                            Ok(m) => m,
+                            Err(RecvTimeoutError::Timeout) => Vec::new(),
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                 };
+                let (msg, next) = coalesce_mouse(msg, &rx);
+                stashed = next;
                 let now = Instant::now();
                 let mut frames = match msg.first().copied() {
                     Some(b'k') | Some(b'm') => expire_and_translate(&msg, &mut keys, video.size(), now),
@@ -1045,6 +1345,42 @@ mod tests {
         expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t);
         let frames = expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t + TAP_HOLD);
         assert_eq!(frames, vec![ch9329::keyboard(0, &[]), ch9329::keyboard(0, &[0x06])]);
+    }
+
+    #[test]
+    fn coalesce_mouse_collapses_moves_without_reordering_clicks_or_keys() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Absolute moves with the same buttons collapse to the newest position and summed wheel,
+        // stopping before a button-down click.
+        let first = proto::mouse_msg(true, 0, 10, 20, -120);
+        tx.send(proto::mouse_msg(true, 0, 50, 60, 0)).unwrap();
+        tx.send(proto::mouse_msg(true, 0, 100, 200, -120)).unwrap();
+        let click = proto::mouse_msg(true, 1, 100, 200, 0);
+        tx.send(click.clone()).unwrap();
+        let (merged, stashed) = coalesce_mouse(first, &rx);
+        assert_eq!(merged, proto::mouse_msg(true, 0, 100, 200, -240));
+        assert_eq!(stashed, Some(click));
+
+        // Relative moves sum dx, dy and wheel, stopping before a key press.
+        let first = proto::mouse_msg(false, 0, 5, -3, 0);
+        tx.send(proto::mouse_msg(false, 0, 10, -7, 120)).unwrap();
+        let key = proto::key_msg(0x04, true, false);
+        tx.send(key.clone()).unwrap();
+        let (merged, stashed) = coalesce_mouse(first, &rx);
+        assert_eq!(merged, proto::mouse_msg(false, 0, 15, -10, 120));
+        assert_eq!(stashed, Some(key));
+
+        // Relative sum stops before overflowing i16.
+        let first = proto::mouse_msg(false, 0, 30_000, 0, 0);
+        let big = proto::mouse_msg(false, 0, 10_000, 0, 0);
+        tx.send(big.clone()).unwrap();
+        let (merged, stashed) = coalesce_mouse(first.clone(), &rx);
+        assert_eq!(merged, first);
+        assert_eq!(stashed, Some(big));
+
+        // Non-mouse messages are left untouched.
+        let k = proto::key_msg(0x04, true, false);
+        assert_eq!(coalesce_mouse(k.clone(), &rx), (k, None));
     }
 
 }

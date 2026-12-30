@@ -42,6 +42,8 @@ static OUT: Mutex<Option<(Sender<Vec<u8>>, HookedKeys)>> = Mutex::new(None);
 static OTHERS_DOWN: AtomicBool = AtomicBool::new(false);
 /// Ctrl+Alt+Shift was pressed: the window should take the keyboard back.
 static RELEASED: AtomicBool = AtomicBool::new(false);
+/// Count of keyboard events seen by the hook (proves Windows hasn't silently removed it).
+static HOOK_EVENTS: AtomicU32 = AtomicU32::new(0);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 /// The message that asks the hook's thread to put a fresh hook in place.
@@ -159,6 +161,21 @@ pub fn take_released() -> bool {
     RELEASED.swap(false, Ordering::SeqCst)
 }
 
+/// Monotonic count of keyboard events seen by the hook (including injected and unmapped keys),
+/// so the window can tell an alive hook from one Windows quietly removed.
+pub fn hook_events() -> u32 {
+    HOOK_EVENTS.load(Ordering::Relaxed)
+}
+
+/// Passes a key from the window's own events through the hook's `HookedKeys` state machine,
+/// keeping presses and releases paired when a key bypasses the hook (injected keys or a brief
+/// rearm gap).
+pub fn feed_key(usage: u8, down: bool) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send((usage, down));
+    }
+}
+
 /// Whether the window in front belongs to this app.
 unsafe fn ours_in_front() -> bool {
     let w = GetForegroundWindow();
@@ -181,22 +198,25 @@ fn testing() -> bool {
 }
 
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) && (testing() || ours_in_front()) {
-        let k = &*(lparam as *const KBDLLHOOKSTRUCT);
-        // Keys typed by other programs (on-screen keyboards, automation) are left alone.
-        if k.flags & LLKHF_INJECTED == 0 || testing() {
-            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            match usage_for(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED != 0) {
-                Some(Some(u)) => {
-                    if let Some(tx) = TX.get() {
-                        let _ = tx.send((u, down));
+    if code == HC_ACTION as i32 {
+        HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
+        if ACTIVE.load(Ordering::SeqCst) && (testing() || ours_in_front()) {
+            let k = &*(lparam as *const KBDLLHOOKSTRUCT);
+            // Keys typed by other programs (on-screen keyboards, automation) are left alone.
+            if k.flags & LLKHF_INJECTED == 0 || testing() {
+                let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                match usage_for(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED != 0) {
+                    Some(Some(u)) => {
+                        if let Some(tx) = TX.get() {
+                            let _ = tx.send((u, down));
+                        }
+                        return 1;
                     }
-                    return 1;
+                    // A key Windows makes up (e.g. the Ctrl it adds to AltGr): swallow it.
+                    Some(None) => return 1,
+                    // Keys the server has no use for (media keys and the like) stay with Windows.
+                    None => {}
                 }
-                // A key Windows makes up (e.g. the Ctrl it adds to AltGr): swallow it.
-                Some(None) => return 1,
-                // Keys the server has no use for (media keys and the like) stay with Windows.
-                None => {}
             }
         }
     }
@@ -487,9 +507,11 @@ mod tests {
         set_active(true);
 
         // A key reaches the adapter straight from the hook, with no window drawing frames.
+        let events_before = hook_events();
         let typed = Instant::now();
         assert_eq!(press(0x28, 0x50, true), 2, "SendInput found no desktop to type on");
         assert_eq!(caught(2), vec![(0x51, true, false), (0x51, false, true)], "Down arrow");
+        assert!(hook_events() != events_before, "hook_events should advance");
         let took = typed.elapsed();
         eprintln!("Down arrow pressed and let go reached the adapter in {took:?}");
         assert!(took < Duration::from_millis(100), "took {took:?}");
@@ -498,6 +520,13 @@ mod tests {
         press(0x41, 0x1E, false);
         assert_eq!(caught(2), vec![(0x04, true, false), (0x04, false, true)], "A");
         assert_eq!(caught(1), vec![(0x04, false, true)], "all up again");
+
+        // A fallback key press fed from the window pairs cleanly with its release from the hook.
+        feed_key(0x05, true);
+        assert_eq!(caught(1), vec![(0x05, true, false)], "fallback B down");
+        key(0x42, 0x30, true); // B up via hook
+        assert_eq!(caught(1), vec![(0x05, false, true)], "hook B up");
+        assert_eq!(caught(1), vec![(0x05, false, true)], "all up again");
 
         // Put the hook back, as the app does when the server takes the keyboard again.
         rearm();

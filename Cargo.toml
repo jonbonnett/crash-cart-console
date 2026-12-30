@@ -1,6 +1,6 @@
 [package]
 name = "crash-cart-console"
-version = "2.1.0"
+version = "2.1.1"
 readme = "README.md"
 edition = "2021"
 description = "Mac and Windows console for a USB crash cart dongle: the server's VGA screen plus its keyboard and mouse"
@@ -47,6 +47,7 @@ objc2-vision = { version = "0.3", default-features = false, features = ["std", "
 [target.'cfg(windows)'.dependencies]
 # The keyboard hook, the accent colour and the Pictures folder.
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Security",

@@ -113,6 +113,12 @@ pub struct Console {
     /// Windows: whether the keyboard hook was sending keys to the server last frame.
     #[cfg(windows)]
     hooked: bool,
+    /// Windows: last seen hook event count, to distinguish injected keys from a dropped hook.
+    #[cfg(windows)]
+    hook_events_seen: u32,
+    /// Windows: rate-limits re-arming the low-level keyboard hook.
+    #[cfg(windows)]
+    last_rearm: Instant,
     held: BTreeSet<u8>,
     prev_mods: [bool; 4],
     vmods: BTreeMap<u8, ModState>,
@@ -222,6 +228,10 @@ impl Console {
             kb_focus: false,
             #[cfg(windows)]
             hooked: false,
+            #[cfg(windows)]
+            hook_events_seen: 0,
+            #[cfg(windows)]
+            last_rearm: Instant::now() - Duration::from_secs(1),
             held: BTreeSet::new(),
             prev_mods: [false; 4],
             vmods: BTreeMap::new(),
@@ -881,8 +891,9 @@ impl Console {
             // key, Alt+Tab and the like reach the server instead of this PC.
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
             let want = self.kb_focus && self.connected() && focused;
+            let was_hooked = self.hooked;
             crate::winkeys::set_others_down(!self.held.is_empty() || !self.vmods.is_empty());
-            if want && !self.hooked {
+            if want && !was_hooked {
                 // Caught keys go straight to the adapter, not through this window's frames.
                 if let Some(d) = &self.dongle {
                     crate::winkeys::connect(Some((d.sender(), self.openterface())));
@@ -890,9 +901,11 @@ impl Console {
                 // Windows can take the hook away while the window is in the background (or the
                 // PC sleeps or locks): start each turn at the keyboard with a fresh one.
                 crate::winkeys::rearm();
+                self.last_rearm = Instant::now();
+                self.hook_events_seen = crate::winkeys::hook_events();
             }
             crate::winkeys::set_active(want);
-            if !want && self.hooked {
+            if !want && was_hooked {
                 crate::winkeys::connect(None);
             }
             self.hooked = want;
@@ -907,23 +920,59 @@ impl Console {
                 return;
             }
             if want && crate::winkeys::running() {
-                // A key the hook should have caught reached the window instead: Windows has
-                // taken the hook away. Put it back, and send these keys the ordinary way below,
-                // so typing carries on.
-                let missed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { repeat: false, .. })));
-                if !missed || !self.kb_focus {
-                    // The hook swallows keys before the window sees them; drop anything else so
-                    // it can't trigger the app's shortcuts. Keep the modifiers in step, so the
-                    // ordinary way starts cleanly if it's ever needed.
-                    let mods = ctx.input_mut(|i| {
-                        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
-                            | egui::Event::Cut | egui::Event::Paste(_)));
-                        i.modifiers
+                let (events, mods) = ctx.input_mut(|i| {
+                    let mut taken = Vec::new();
+                    i.events.retain(|e| {
+                        let ours = matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy
+                            | egui::Event::Cut | egui::Event::Paste(_));
+                        if ours {
+                            taken.push(e.clone());
+                        }
+                        !ours
                     });
-                    self.prev_mods = [mods.ctrl, mods.shift, mods.alt, mods.mac_cmd];
+                    (taken, i.modifiers)
+                });
+                let now = [mods.ctrl, mods.shift, mods.alt, mods.mac_cmd];
+                // On the frame the hook first activates, events in `i.events` were queued before
+                // `set_active(true)` (e.g. a stray Tab release after Alt+Tab into this window):
+                // drop them and sync modifiers rather than sending phantom presses or rearming.
+                if !was_hooked {
+                    self.prev_mods = now;
                     return;
                 }
-                crate::winkeys::rearm();
+                let hook_now = crate::winkeys::hook_events();
+                let hook_saw_activity = hook_now != self.hook_events_seen;
+                self.hook_events_seen = hook_now;
+                let has_key = events.iter().any(|e| matches!(e, egui::Event::Key { .. }));
+                // Route keys that bypassed the hook (injected keys or a dropped hook) through
+                // `winkeys::feed_key` so presses and releases stay paired in one `HookedKeys`
+                // state instead of splitting across `self.held` and the hook.
+                if has_key || !hook_saw_activity {
+                    let usages = [proto::LCTRL, proto::LSHIFT, proto::LALT, proto::LWIN];
+                    for i in 0..4 {
+                        if now[i] != self.prev_mods[i] {
+                            crate::winkeys::feed_key(usages[i], now[i]);
+                        }
+                    }
+                }
+                self.prev_mods = now;
+                let mut saw_unhooked_press = false;
+                for e in events {
+                    if let egui::Event::Key { key, physical_key, pressed, repeat, .. } = e {
+                        let Some(u) = proto::hid_for(physical_key.unwrap_or(key)) else { continue };
+                        if pressed && !repeat {
+                            saw_unhooked_press = true;
+                        }
+                        crate::winkeys::feed_key(u, pressed);
+                    }
+                }
+                // Only rearm when a new key press reached the window and the hook saw no events
+                // at all (meaning Windows actually dropped the hook, not an injected key).
+                if saw_unhooked_press && !hook_saw_activity && self.last_rearm.elapsed() >= Duration::from_millis(500) {
+                    crate::winkeys::rearm();
+                    self.last_rearm = Instant::now();
+                }
+                return;
             }
         }
         if !self.kb_focus || !self.connected() {
@@ -974,8 +1023,8 @@ impl Console {
                     self.key(u, true);
                 } else if self.held.contains(&u) {
                     self.key(u, false);
-                } else {
-                    // e.g. Cmd+C/V/X: the press became a copy/paste event, only the release came.
+                } else if cfg!(target_os = "macos") && mods.mac_cmd && matches!(u, 0x06 | 0x19 | 0x1B) {
+                    // macOS Cmd+C/V/X: the press became a copy/cut/paste event, only the release came.
                     self.press_sequence(&[u]);
                 }
             }
@@ -1513,5 +1562,24 @@ mod tests {
         assert!(!c.grab.picking);
         // One-Tap Key stays armed across an automatic drop (e.g. server reboot).
         assert!(c.repeat.is_some());
+    }
+
+    #[test]
+    fn stray_key_release_does_not_send_phantom_keypress() {
+        let (mut c, rx) = console(usbdev::Kind::StarTech);
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        c.take_keyboard(&ctx);
+        let _ = ctx.end_pass();
+        assert!(keys_sent(&rx).is_empty(), "stray Tab release must not emit a press");
+        assert!(c.scheduled.is_empty());
     }
 }
