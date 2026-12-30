@@ -17,10 +17,11 @@
 use crate::capture::{self, VideoState};
 use crate::proto::{self, Status, TileDecoder};
 use crate::usbdev::{DevEvent, Dongle, Kind, Waker};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -331,6 +332,49 @@ fn expire_and_translate(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Inst
     frames
 }
 
+/// Merges `next` into `cur` when both are mouse messages with the same mode and button state
+/// and summing their deltas/wheel does not overflow `i16`. Returns `false` if they cannot merge.
+fn merge_mouse_msgs(cur: &mut [u8], next: &[u8]) -> bool {
+    if cur.first() != Some(&b'm')
+        || cur.len() < 9
+        || next.first() != Some(&b'm')
+        || next.len() < 9
+        || next[1] != cur[1]
+        || next[2] != cur[2]
+    {
+        return false;
+    }
+    let z0 = i16::from_be_bytes([cur[7], cur[8]]) as i32;
+    let z1 = i16::from_be_bytes([next[7], next[8]]) as i32;
+    let Ok(z) = i16::try_from(z0 + z1) else {
+        return false;
+    };
+    if cur[1] != 0 {
+        // Absolute: latest position wins; wheel steps accumulate.
+        cur[3..7].copy_from_slice(&next[3..7]);
+        cur[7..9].copy_from_slice(&z.to_be_bytes());
+        true
+    } else {
+        // Relative: accumulate dx, dy and wheel without overflowing i16.
+        let x0 = i16::from_be_bytes([cur[3], cur[4]]) as i32;
+        let y0 = i16::from_be_bytes([cur[5], cur[6]]) as i32;
+        let x1 = i16::from_be_bytes([next[3], next[4]]) as i32;
+        let y1 = i16::from_be_bytes([next[5], next[6]]) as i32;
+        let (Ok(x), Ok(y)) = (i16::try_from(x0 + x1), i16::try_from(y0 + y1)) else {
+            return false;
+        };
+        cur[3..5].copy_from_slice(&x.to_be_bytes());
+        cur[5..7].copy_from_slice(&y.to_be_bytes());
+        cur[7..9].copy_from_slice(&z.to_be_bytes());
+        true
+    }
+}
+
+/// True when `msg` is a pure pointer move (same button state as last sent, no wheel scroll).
+fn is_pure_mouse_move(msg: &[u8], last_buttons: u8) -> bool {
+    msg.first() == Some(&b'm') && msg.len() >= 9 && msg[2] == last_buttons && msg[7] == 0 && msg[8] == 0
+}
+
 /// Combines back-to-back mouse moves already waiting in `rx` that share the same mode and
 /// button state, keeping the newest absolute position or summing relative deltas and wheel
 /// steps. Stops at the first non-mouse or button-changing message and returns it as `stashed`
@@ -343,30 +387,8 @@ fn coalesce_mouse(mut cur: Vec<u8>, rx: &Receiver<Vec<u8>>) -> (Vec<u8>, Option<
         let Ok(next) = rx.try_recv() else {
             return (cur, None);
         };
-        if next.first() != Some(&b'm') || next.len() < 9 || next[1] != cur[1] || next[2] != cur[2] {
+        if !merge_mouse_msgs(&mut cur, &next) {
             return (cur, Some(next));
-        }
-        let z0 = i16::from_be_bytes([cur[7], cur[8]]) as i32;
-        let z1 = i16::from_be_bytes([next[7], next[8]]) as i32;
-        let Ok(z) = i16::try_from(z0 + z1) else {
-            return (cur, Some(next));
-        };
-        if cur[1] != 0 {
-            // Absolute: latest position wins; wheel steps accumulate.
-            cur[3..7].copy_from_slice(&next[3..7]);
-            cur[7..9].copy_from_slice(&z.to_be_bytes());
-        } else {
-            // Relative: accumulate dx, dy and wheel without overflowing i16.
-            let x0 = i16::from_be_bytes([cur[3], cur[4]]) as i32;
-            let y0 = i16::from_be_bytes([cur[5], cur[6]]) as i32;
-            let x1 = i16::from_be_bytes([next[3], next[4]]) as i32;
-            let y1 = i16::from_be_bytes([next[5], next[6]]) as i32;
-            let (Ok(x), Ok(y)) = (i16::try_from(x0 + x1), i16::try_from(y0 + y1)) else {
-                return (cur, Some(next));
-            };
-            cur[3..5].copy_from_slice(&x.to_be_bytes());
-            cur[5..7].copy_from_slice(&y.to_be_bytes());
-            cur[7..9].copy_from_slice(&z.to_be_bytes());
         }
     }
 }
@@ -805,10 +827,11 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     // Mac may first ask the user for permission); problems come back as events.
     capture::start(found.video, decoder, video.clone(), dongle.paused.clone(), alive.clone(), etx.clone(), wake.clone());
 
-    // Keyboard reports the chip has taken (it answers each one); counted so a report it
-    // didn't take can be sent again. A lost key-up leaves the key held on the server, which
-    // then repeats it.
-    let key_acks = Arc::new(AtomicU32::new(0));
+    // Keyboard and mouse reports the chip has taken (it answers each one); tracked so dropped
+    // keyboard reports and mouse clicks can be retried and mouse motion paces itself to the
+    // chip's drain rate instead of overrunning it.
+    let key_acks = Arc::new(AckSignal::default());
+    let mouse_acks = Arc::new(AckSignal::default());
 
     // Replies from the chip.
     let reader = match &port {
@@ -822,6 +845,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         let wake = wake.clone();
         let etx = etx.clone();
         let key_acks = key_acks.clone();
+        let mouse_acks = mouse_acks.clone();
         thread::spawn(move || {
             let mut parser = ch9329::Parser::default();
             let mut buf = [0u8; 256];
@@ -830,7 +854,11 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     Ok(n) => {
                         for (cmd, data) in parser.push(&buf[..n]) {
                             if cmd == ch9329::KEYBOARD | 0x80 && data.first() == Some(&0) {
-                                key_acks.fetch_add(1, Ordering::SeqCst);
+                                key_acks.notify();
+                            } else if (cmd == ch9329::MOUSE_ABS | 0x80 || cmd == ch9329::MOUSE_REL | 0x80)
+                                && data.first() == Some(&0)
+                            {
+                                mouse_acks.notify();
                             } else if cmd == ch9329::GET_INFO | 0x80 {
                                 let mut c = chip.lock().unwrap();
                                 let before = c.leds;
@@ -868,26 +896,84 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
             let mut port = port;
             // A tap counts from when the chip has the whole report.
             let mut keys = Keys { hold: TAP_HOLD + wire_time(14, port_baud), ..Default::default() };
-            let mut unanswered = 0u32;
+            let mut state = WriterState::default();
             let mut last_info = Instant::now() - Duration::from_secs(10);
             let mut last_drive = Instant::now() - Duration::from_secs(10);
-            let mut stashed: Option<Vec<u8>> = None;
+            let mut pending_move: Option<Vec<u8>> = None;
+            let mut stashed: VecDeque<Vec<u8>> = VecDeque::new();
+            let move_gap = mouse_move_gap(port_baud);
             while alive.load(Ordering::SeqCst) {
-                let msg = match stashed.take() {
+                let next_move_due = pending_move
+                    .as_ref()
+                    .and_then(|_| state.last_mouse_at.map(|t| t + move_gap));
+                let mut msg = match stashed.pop_front() {
                     Some(m) => m,
                     None => {
-                        // Wait for the next message, or until a tap is due to be let go.
-                        let idle = Duration::from_millis(250);
-                        let wait = keys.next_due().map_or(idle, |t| t.saturating_duration_since(Instant::now()).min(idle));
-                        match rx.recv_timeout(wait) {
-                            Ok(m) => m,
-                            Err(RecvTimeoutError::Timeout) => Vec::new(),
-                            Err(RecvTimeoutError::Disconnected) => break,
+                        let now = Instant::now();
+                        if next_move_due.is_some_and(|t| t <= now) {
+                            pending_move.take().unwrap()
+                        } else {
+                            // Wait for the next message, a tap expiry, or a paced mouse move.
+                            let idle = Duration::from_millis(250);
+                            let mut wait = keys.next_due().map_or(idle, |t| t.saturating_duration_since(now).min(idle));
+                            if let Some(t) = next_move_due {
+                                wait = wait.min(t.saturating_duration_since(now));
+                            }
+                            match rx.recv_timeout(wait) {
+                                Ok(m) => m,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if next_move_due.is_some_and(|t| t <= Instant::now()) {
+                                        pending_move.take().unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
                         }
                     }
                 };
-                let (msg, next) = coalesce_mouse(msg, &rx);
-                stashed = next;
+                if is_pure_mouse_move(&msg, state.last_mouse_buttons) {
+                    let (merged, next) = coalesce_mouse(msg, &rx);
+                    if let Some(n) = next {
+                        stashed.push_back(n);
+                    }
+                    let combined = match pending_move.take() {
+                        Some(mut prev) => {
+                            if merge_mouse_msgs(&mut prev, &merged) {
+                                prev
+                            } else {
+                                stashed.push_front(merged);
+                                prev
+                            }
+                        }
+                        None => merged,
+                    };
+                    let still_cooling = state.last_mouse_at.is_some_and(|t| t.elapsed() < move_gap);
+                    if still_cooling && stashed.is_empty() {
+                        pending_move = Some(combined);
+                        if keys.next_due().is_none_or(|t| t > Instant::now()) {
+                            continue;
+                        }
+                        // A key tap is already due: expire it now while holding the move.
+                        msg = Vec::new();
+                    } else {
+                        msg = combined;
+                    }
+                } else if !msg.is_empty() {
+                    // Flush any deferred mouse move before a click, scroll, key, or command so
+                    // pointer position always precedes clicks and input order stays exact.
+                    if let Some(prev) = pending_move.take() {
+                        stashed.push_front(msg);
+                        msg = prev;
+                    } else {
+                        let (merged, next) = coalesce_mouse(msg, &rx);
+                        if let Some(n) = next {
+                            stashed.push_back(n);
+                        }
+                        msg = merged;
+                    }
+                }
                 let now = Instant::now();
                 let mut frames = match msg.first().copied() {
                     Some(b'k') | Some(b'm') => expire_and_translate(&msg, &mut keys, video.size(), now),
@@ -934,7 +1020,7 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                 }
                 if let Some(p) = &mut port {
                     let answered = chip.lock().unwrap().answered;
-                    if let Err(e) = write_frames(p, frames, &key_acks, answered, &mut unanswered, port_baud) {
+                    if let Err(e) = write_frames(p, frames, &key_acks, &mouse_acks, answered, &mut state, port_baud) {
                         gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
                         return;
                     }
@@ -948,59 +1034,142 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     Ok(dongle)
 }
 
-/// Sends of one keyboard report before giving up on the chip's answer.
+/// Counts chip replies of one kind and wakes a waiting writer immediately (avoiding
+/// Windows' 15.6 ms default sleep timer resolution).
+#[derive(Default)]
+struct AckSignal {
+    count: Mutex<u32>,
+    cvar: Condvar,
+}
+
+impl AckSignal {
+    fn count(&self) -> u32 {
+        *self.count.lock().unwrap()
+    }
+    fn notify(&self) {
+        let mut c = self.count.lock().unwrap();
+        *c = c.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+    fn wait_since(&self, before: u32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut c = self.count.lock().unwrap();
+        while *c == before {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, res) = self.cvar.wait_timeout(c, rem).unwrap();
+            c = guard;
+            if res.timed_out() && *c == before {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Per-connection writer pacing and ACK health tracking.
+#[derive(Default)]
+struct WriterState {
+    key_unanswered: u32,
+    mouse_unanswered: u32,
+    last_mouse_buttons: u8,
+    last_mouse_at: Option<Instant>,
+}
+
+/// Sends of one keyboard report or mouse click before giving up on the chip's answer.
 const KEY_TRIES: usize = 3;
 
-/// Writes the chip's frames in order. Keyboard reports wait for the chip's answer (`acks`
-/// counts them; it comes in about 2 ms at 115200 baud) and go again if it doesn't come; a
-/// chip that never answers (`answered` false, or `unanswered` reports in a row) isn't waited
-/// on.
+/// Minimum spacing between any two consecutive mouse frames (one standard 8 ms USB Full-Speed
+/// HID polling interval), so back-to-back move/click or split relative moves don't collide in
+/// the chip's HID IN buffer.
+const MIN_MOUSE_FRAME_GAP: Duration = Duration::from_millis(8);
+
+/// Minimum interval between pure pointer moves (~50 Hz at 115200 baud, ~30 Hz at 9600) so the
+/// CH32V208 / CH9329 chip is never overrun.
+fn mouse_move_gap(baud: u32) -> Duration {
+    if baud >= BAUD { Duration::from_millis(20) } else { Duration::from_millis(33) }
+}
+
+/// Wheel byte inside a CH9329 absolute (`0x04`) or relative (`0x05`) mouse frame.
+fn frame_wheel(f: &[u8]) -> u8 {
+    match f.get(3).copied() {
+        Some(ch9329::MOUSE_ABS) => f.get(11).copied().unwrap_or(0),
+        Some(ch9329::MOUSE_REL) => f.get(9).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Writes the chip's frames in order. Keyboard reports and mouse button/wheel changes wait for
+/// the chip's ACK and retry up to `KEY_TRIES` times if missed; pure mouse moves wait once for
+/// an ACK (flow-controlling to the chip without retrying stale positions). A chip that stops
+/// answering (8 reports in a row) is no longer waited on.
 fn write_frames<W: Write + ?Sized>(
     p: &mut W,
     frames: Vec<Vec<u8>>,
-    acks: &AtomicU32,
+    key_acks: &AckSignal,
+    mouse_acks: &AckSignal,
     answered: bool,
-    unanswered: &mut u32,
+    state: &mut WriterState,
     baud: u32,
 ) -> std::io::Result<()> {
     for f in frames {
-        let is_key = f.get(3) == Some(&ch9329::KEYBOARD);
-        let wait = is_key && *unanswered < 8 && answered;
-        let tries = if wait { KEY_TRIES } else { 1 };
-        for t in 0..tries {
-            let before = acks.load(Ordering::SeqCst);
+        let cmd = f.get(3).copied();
+        if cmd == Some(ch9329::KEYBOARD) {
+            let wait = answered && state.key_unanswered < 8;
+            let tries = if wait { KEY_TRIES } else { 1 };
+            for t in 0..tries {
+                let before = key_acks.count();
+                p.write_all(&f)?;
+                if !wait {
+                    break;
+                }
+                if key_acks.wait_since(before, ack_time(baud)) {
+                    state.key_unanswered = 0;
+                    break;
+                }
+                if t + 1 == tries {
+                    state.key_unanswered += 1;
+                }
+            }
+        } else if matches!(cmd, Some(ch9329::MOUSE_ABS | ch9329::MOUSE_REL)) {
+            let buttons = f.get(6).copied().unwrap_or(0);
+            let wheel = frame_wheel(&f);
+            let important = buttons != state.last_mouse_buttons || wheel != 0;
+            if let Some(last) = state.last_mouse_at {
+                if let Some(gap) = MIN_MOUSE_FRAME_GAP.checked_sub(last.elapsed()) {
+                    thread::sleep(gap);
+                }
+            }
+            let wait = answered && state.mouse_unanswered < 8;
+            let tries = if wait && important { KEY_TRIES } else { 1 };
+            for t in 0..tries {
+                let before = mouse_acks.count();
+                p.write_all(&f)?;
+                if !wait {
+                    break;
+                }
+                if mouse_acks.wait_since(before, ack_time(baud)) {
+                    state.mouse_unanswered = 0;
+                    break;
+                }
+                if t + 1 == tries {
+                    state.mouse_unanswered += 1;
+                }
+            }
+            state.last_mouse_buttons = buttons;
+            state.last_mouse_at = Some(Instant::now());
+        } else {
             p.write_all(&f)?;
-            if !wait {
-                break;
-            }
-            if wait_for_ack(acks, before, ack_time(baud)) {
-                *unanswered = 0;
-                break;
-            }
-            if t + 1 == tries {
-                *unanswered += 1;
-            }
         }
     }
     Ok(())
 }
 
-/// How long to wait for the chip's answer to a keyboard report: the report going down the
-/// line and the answer coming back, with room to spare (about 14 ms at 115200 baud).
+/// How long to wait for the chip's answer to a keyboard or mouse report: the report going down
+/// the line and the answer coming back, with room to spare (about 14 ms at 115200 baud).
 fn ack_time(baud: u32) -> Duration {
     Duration::from_millis(10) + wire_time(14, baud) * 3
-}
-
-/// Waits up to `limit` for the chip to answer a keyboard report.
-fn wait_for_ack(acks: &AtomicU32, before: u32, limit: Duration) -> bool {
-    let until = Instant::now() + limit;
-    while Instant::now() < until {
-        if acks.load(Ordering::SeqCst) != before {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    false
 }
 
 /// The status the console expects from the dongle, made from what the picture and the chip
@@ -1204,28 +1373,42 @@ mod tests {
     }
 
     /// A stand-in for the chip's serial port: notes when each frame arrives, and answers
-    /// keyboard reports (after `drop` of them go unanswered) unless `mute`.
+    /// keyboard and mouse reports (after `drop` of them go unanswered) unless `mute`.
     struct FakeChip {
         log: Vec<(Instant, Vec<u8>)>,
-        acks: Arc<AtomicU32>,
+        key_acks: Arc<AckSignal>,
+        mouse_acks: Arc<AckSignal>,
         drop: usize,
         mute: bool,
     }
 
     impl FakeChip {
-        fn new(acks: &Arc<AtomicU32>) -> Self {
-            FakeChip { log: Vec::new(), acks: acks.clone(), drop: 0, mute: false }
+        fn new(key_acks: &Arc<AckSignal>, mouse_acks: &Arc<AckSignal>) -> Self {
+            FakeChip {
+                log: Vec::new(),
+                key_acks: key_acks.clone(),
+                mouse_acks: mouse_acks.clone(),
+                drop: 0,
+                mute: false,
+            }
         }
     }
 
     impl Write for FakeChip {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.log.push((Instant::now(), buf.to_vec()));
-            if buf.get(3) == Some(&ch9329::KEYBOARD) && !self.mute {
-                if self.drop > 0 {
-                    self.drop -= 1;
-                } else {
-                    self.acks.fetch_add(1, Ordering::SeqCst);
+            if !self.mute {
+                let target = match buf.get(3).copied() {
+                    Some(ch9329::KEYBOARD) => Some(&self.key_acks),
+                    Some(ch9329::MOUSE_ABS | ch9329::MOUSE_REL) => Some(&self.mouse_acks),
+                    _ => None,
+                };
+                if let Some(acks) = target {
+                    if self.drop > 0 {
+                        self.drop -= 1;
+                    } else {
+                        acks.notify();
+                    }
                 }
             }
             Ok(buf.len())
@@ -1239,30 +1422,32 @@ mod tests {
 
     #[test]
     fn a_report_the_chip_misses_goes_again() {
-        let acks = Arc::new(AtomicU32::new(0));
-        let mut chip = FakeChip::new(&acks);
+        let key_acks = Arc::new(AckSignal::default());
+        let mouse_acks = Arc::new(AckSignal::default());
+        let mut chip = FakeChip::new(&key_acks, &mouse_acks);
         chip.drop = 1;
-        let mut unanswered = 0;
+        let mut state = WriterState::default();
         let frames = Keys::default().apply(DOWN_ARROW, true, false, Instant::now()).into_iter().collect();
-        write_frames(&mut chip, frames, &acks, true, &mut unanswered, BAUD).unwrap();
+        write_frames(&mut chip, frames, &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
         assert_eq!(chip.log.len(), 2, "press, press again");
         assert_eq!(chip.log[0].1, chip.log[1].1);
-        assert_eq!(unanswered, 0);
+        assert_eq!(state.key_unanswered, 0);
     }
 
     #[test]
     fn a_chip_that_stops_answering_is_no_longer_waited_on() {
-        let acks = Arc::new(AtomicU32::new(0));
-        let mut chip = FakeChip::new(&acks);
+        let key_acks = Arc::new(AckSignal::default());
+        let mouse_acks = Arc::new(AckSignal::default());
+        let mut chip = FakeChip::new(&key_acks, &mouse_acks);
         chip.mute = true;
-        let mut unanswered = 7;
+        let mut state = WriterState { key_unanswered: 7, ..Default::default() };
         let press = || Keys::default().apply(DOWN_ARROW, true, false, Instant::now()).into_iter().collect::<Vec<_>>();
-        write_frames(&mut chip, press(), &acks, true, &mut unanswered, BAUD).unwrap();
+        write_frames(&mut chip, press(), &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
         // Three tries for the press, all unanswered: that's eight reports in a row...
-        assert_eq!(unanswered, 8);
+        assert_eq!(state.key_unanswered, 8);
         let n = chip.log.len();
         let started = Instant::now();
-        write_frames(&mut chip, press(), &acks, true, &mut unanswered, BAUD).unwrap();
+        write_frames(&mut chip, press(), &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
         // ...and from then on each report goes once, without waiting.
         assert_eq!(chip.log.len(), n + 1);
         assert!(started.elapsed() < Duration::from_millis(30));
@@ -1272,14 +1457,15 @@ mod tests {
     fn a_key_goes_out_without_waiting_behind_the_one_before() {
         // Two keys and a mouse move in a row reach the chip within a few milliseconds: no
         // tap holds the line any more.
-        let acks = Arc::new(AtomicU32::new(0));
-        let mut chip = FakeChip::new(&acks);
+        let key_acks = Arc::new(AckSignal::default());
+        let mouse_acks = Arc::new(AckSignal::default());
+        let mut chip = FakeChip::new(&key_acks, &mouse_acks);
         let mut keys = Keys::default();
-        let mut unanswered = 0;
+        let mut state = WriterState::default();
         let started = Instant::now();
         for m in [proto::key_msg(0x04, true, false), proto::key_msg(0x05, true, false), proto::mouse_msg(false, 0, 5, 5, 0)] {
             let frames = translate(&m, &mut keys, (1920, 1080));
-            write_frames(&mut chip, frames, &acks, true, &mut unanswered, BAUD).unwrap();
+            write_frames(&mut chip, frames, &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
         }
         assert_eq!(chip.log.len(), 3);
         assert!(started.elapsed() < Duration::from_millis(20), "took {:?}", started.elapsed());
@@ -1313,16 +1499,46 @@ mod tests {
     }
 
     #[test]
-    fn mouse_frames_go_without_waiting() {
-        let acks = Arc::new(AtomicU32::new(0));
-        let mut chip = FakeChip::new(&acks);
+    fn mouse_clicks_retry_when_missed_and_pure_moves_do_not() {
+        let key_acks = Arc::new(AckSignal::default());
+        let mouse_acks = Arc::new(AckSignal::default());
+        let mut chip = FakeChip::new(&key_acks, &mouse_acks);
+        let mut state = WriterState::default();
+
+        // A missed pure move is sent once (never stalls retrying a stale position).
+        chip.drop = 1;
+        write_frames(&mut chip, vec![ch9329::mouse_abs(0, 100, 200, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        assert_eq!(chip.log.len(), 1);
+        assert_eq!(state.mouse_unanswered, 1);
+
+        // A missed click (button changed 0 -> 1) is retried until ACKed.
+        chip.drop = 1;
+        write_frames(&mut chip, vec![ch9329::mouse_abs(1, 100, 200, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        assert_eq!(chip.log.len(), 3, "move + dropped click + retried click");
+        assert_eq!(chip.log[1].1, chip.log[2].1);
+        assert_eq!(state.mouse_unanswered, 0);
+        assert_eq!(state.last_mouse_buttons, 1);
+
+        // Pure move detection distinguishes moves from button changes and wheel scrolls.
+        assert!(is_pure_mouse_move(&proto::mouse_msg(true, 1, 50, 60, 0), 1));
+        assert!(!is_pure_mouse_move(&proto::mouse_msg(true, 0, 50, 60, 0), 1));
+        assert!(!is_pure_mouse_move(&proto::mouse_msg(true, 1, 50, 60, -120), 1));
+    }
+
+    #[test]
+    fn mute_mouse_chip_stops_waiting_after_eight_misses() {
+        let key_acks = Arc::new(AckSignal::default());
+        let mouse_acks = Arc::new(AckSignal::default());
+        let mut chip = FakeChip::new(&key_acks, &mouse_acks);
         chip.mute = true;
-        let mut unanswered = 0;
+        let mut state = WriterState { mouse_unanswered: 7, ..Default::default() };
+        write_frames(&mut chip, vec![ch9329::mouse_rel(0, 1, 1, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
+        assert_eq!(state.mouse_unanswered, 8);
+        state.last_mouse_at = None;
         let started = Instant::now();
-        write_frames(&mut chip, vec![ch9329::mouse_rel(0, 1, 1, 0), ch9329::mouse_rel(0, 1, 1, 0)], &acks, true, &mut unanswered, BAUD).unwrap();
+        write_frames(&mut chip, vec![ch9329::mouse_rel(1, 0, 0, 0)], &key_acks, &mouse_acks, true, &mut state, BAUD).unwrap();
         assert_eq!(chip.log.len(), 2);
-        assert!(started.elapsed() < Duration::from_millis(30));
-        assert_eq!(unanswered, 0);
+        assert!(started.elapsed() < Duration::from_millis(20));
     }
 
     #[test]
