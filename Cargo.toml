@@ -47,6 +47,7 @@ objc2-vision = { version = "0.3", default-features = false, features = ["std", "
 [target.'cfg(windows)'.dependencies]
 # The keyboard hook, the accent colour and the Pictures folder.
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Security",
