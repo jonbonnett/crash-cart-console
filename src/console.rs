@@ -78,6 +78,40 @@ struct ModeFix {
     started: Instant,
 }
 
+/// How the local mouse pointer is displayed over live server video in Absolute mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum CursorStyle {
+    #[default]
+    Dot,
+    Hidden,
+    System,
+}
+
+impl CursorStyle {
+    pub(super) const ALL: [CursorStyle; 3] = [CursorStyle::Dot, CursorStyle::Hidden, CursorStyle::System];
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            CursorStyle::Dot => "Subtle dot (avoids double cursor)",
+            CursorStyle::Hidden => "Hidden (server pointer only)",
+            CursorStyle::System => "System crosshair",
+        }
+    }
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            CursorStyle::Dot => "dot",
+            CursorStyle::Hidden => "hidden",
+            CursorStyle::System => "system",
+        }
+    }
+    pub(super) fn from_code(s: &str) -> Self {
+        match s {
+            "hidden" => CursorStyle::Hidden,
+            "system" => CursorStyle::System,
+            _ => CursorStyle::Dot,
+        }
+    }
+}
+
 pub struct Console {
     decoder: Arc<Mutex<TileDecoder>>,
     dongle: Option<Dongle>,
@@ -88,6 +122,9 @@ pub struct Console {
     ctx: Option<egui::Context>,
     active: (usize, usize),
     zoom: Zoom,
+    pan: Vec2,
+    pin_toolbar: bool,
+    cursor_style: CursorStyle,
     show_settings: bool,
     show_keyboard: bool,
     overlay: Option<String>,
@@ -98,6 +135,14 @@ pub struct Console {
     first_seen: Option<Instant>,
     open_failures: u32,
     usb_seen: Vec<usbdev::Seen>,
+    /// All crash-cart adapters seen in the most recent USB scan: `(id, display_label)`.
+    adapters: Vec<(String, String)>,
+    preferred_adapter: Option<String>,
+    active_adapter_id: Option<String>,
+    openterface_video_id: Option<(u16, u16)>,
+    capture_pref: crate::capture::CapturePref,
+    crop_mode: proto::CropMode,
+    kb_layout: proto::KeyboardLayout,
     toast_text: String,
     toast_at: Instant,
     /// Why the connection last dropped by itself, shown as the toolbar status's help tag
@@ -150,6 +195,22 @@ pub struct Console {
     mouse_hz: u32,
     sensitivity: f32,
     lefty: bool,
+    // keep-awake mouse jiggler
+    keep_awake: bool,
+    last_jiggle: Instant,
+    jiggle_dir: i32,
+    // clip recording & rolling 15s boot buffer
+    recorder: crate::clip::Recorder,
+    clip_saving: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    // optional Openterface HDMI/DP audio monitor
+    audio: Option<crate::audio::AudioMonitor>,
+    audio_enabled: bool,
+    audio_volume: f32,
+    // opt-in GitHub update check
+    update_rx: Option<std::sync::mpsc::Receiver<crate::update::UpdateResult>>,
+    update_status: Option<crate::update::UpdateResult>,
+    // remembered window geometry
+    last_win_geom: Option<([i32; 2], Option<[i32; 2]>)>,
     // firmware
     firmware_prompt: Option<Vec<u8>>,
     installing_until: Option<Instant>,
@@ -165,6 +226,9 @@ pub struct Console {
     show_type: bool,
     type_text: String,
     type_enter: bool,
+    mask_type_text: bool,
+    snippets: Vec<(String, String)>,
+    snippet_name: String,
     // picture rate actually shown
     shown_fps: u32,
     fps_count: u32,
@@ -200,6 +264,9 @@ const REPEAT_EVERY: [(&str, u64); 4] = [("0.25 s", 250), ("0.5 s", 500), ("1 s",
 impl Console {
     pub fn new(data_dir: Option<PathBuf>, screenshot: Option<PathBuf>, quit_at: Option<Instant>) -> Self {
         let shooting = screenshot.is_some();
+        let mut recorder = crate::clip::Recorder::default();
+        recorder.rolling_enabled = files::saved::<bool>("rolling_clip").unwrap_or(false);
+        let preferred_adapter = files::saved::<String>("preferred_adapter").filter(|s| !s.is_empty());
         Self {
             decoder: Arc::new(Mutex::new(TileDecoder::default())),
             dongle: None,
@@ -210,6 +277,9 @@ impl Console {
             ctx: None,
             active: (1024, 768),
             zoom: Zoom::Fit,
+            pan: Vec2::ZERO,
+            pin_toolbar: files::saved::<bool>("pin_toolbar").unwrap_or(false),
+            cursor_style: files::saved::<String>("cursor_style").map(|s| CursorStyle::from_code(&s)).unwrap_or_default(),
             show_settings: false,
             show_keyboard: false,
             overlay: None,
@@ -220,6 +290,13 @@ impl Console {
             first_seen: None,
             open_failures: 0,
             usb_seen: Vec::new(),
+            adapters: Vec::new(),
+            preferred_adapter,
+            active_adapter_id: None,
+            openterface_video_id: None,
+            capture_pref: files::saved::<String>("capture_pref").map(|s| crate::capture::CapturePref::from_code(&s)).unwrap_or_default(),
+            crop_mode: files::saved::<String>("crop_mode").map(|s| proto::CropMode::from_code(&s)).unwrap_or_default(),
+            kb_layout: files::saved::<String>("keyboard_layout").map(|s| proto::KeyboardLayout::from_code(&s)).unwrap_or_default(),
             toast_text: String::new(),
             toast_at: Instant::now(),
             quiet_note: String::new(),
@@ -260,6 +337,17 @@ impl Console {
             mouse_hz: files::saved::<u32>("mouse_hz").filter(|hz| [60, 125, 250].contains(hz)).unwrap_or(125),
             sensitivity: files::saved::<f32>("tracking_speed").map(|v| v.clamp(0.25, 3.0)).unwrap_or(1.0),
             lefty: files::saved::<bool>("swap_buttons").unwrap_or(false),
+            keep_awake: false,
+            last_jiggle: Instant::now(),
+            jiggle_dir: 1,
+            recorder,
+            clip_saving: None,
+            audio: None,
+            audio_enabled: false,
+            audio_volume: 0.8,
+            update_rx: None,
+            update_status: None,
+            last_win_geom: None,
             firmware_prompt: None,
             installing_until: None,
             screenshot,
@@ -272,6 +360,9 @@ impl Console {
             show_type: false,
             type_text: String::new(),
             type_enter: false,
+            mask_type_text: files::saved::<bool>("mask_type_text").unwrap_or(false),
+            snippets: files::saved_snippets(),
+            snippet_name: String::new(),
             shown_fps: 0,
             fps_count: 0,
             fps_at: Instant::now(),
@@ -344,9 +435,15 @@ impl Console {
 
     // ------------------------------------------------------------ connection
     fn try_connect(&mut self, by_hand: bool) {
-        let (found, seen) = usbdev::scan();
+        let (all_found, seen) = usbdev::scan_all();
         self.usb_seen = seen;
-        let Some(found) = found else {
+        self.adapters = all_found.iter().map(|f| (f.id(), f.label())).collect();
+        let chosen = self
+            .preferred_adapter
+            .as_deref()
+            .and_then(|pref| all_found.iter().find(|f| f.id() == pref))
+            .or_else(|| all_found.first());
+        let Some(found) = chosen else {
             self.first_seen = None;
             let other = self.usb_seen.iter().find(|s| s.same_maker && !s.ours).map(|s| s.label.clone());
             if by_hand {
@@ -376,11 +473,18 @@ impl Console {
             }
             None => std::sync::Arc::new(|| {}),
         };
-        let opened = match &found {
-            usbdev::Found::StarTech(info) => Dongle::open(info, self.decoder.clone(), wake),
-            usbdev::Found::Openterface(f) => crate::openterface::open(f, self.decoder.clone(), wake),
+        let adapter_id = found.id();
+        let opf_vid = match found {
+            usbdev::Found::Openterface(f) => Some(f.video),
+            usbdev::Found::StarTech(_) => None,
         };
-        let name = match &found {
+        let opened = match found {
+            usbdev::Found::StarTech(info) => Dongle::open(info, self.decoder.clone(), wake),
+            usbdev::Found::Openterface(f) => {
+                crate::openterface::open(f, self.capture_pref, self.crop_mode, self.decoder.clone(), wake)
+            }
+        };
+        let name = match found {
             usbdev::Found::StarTech(_) => "dongle",
             usbdev::Found::Openterface(f) => f.model,
         };
@@ -390,6 +494,8 @@ impl Console {
                 self.st = DevState { no_video: 99, need_versions: true, ..Default::default() };
                 self.mode_fix = None;
                 self.dongle = Some(d);
+                self.active_adapter_id = Some(adapter_id);
+                self.openterface_video_id = opf_vid;
                 self.quiet_note.clear();
                 self.overlay = Some("Connecting…".into());
                 // Start-up: (Linux mode), versions, status.
@@ -417,11 +523,189 @@ impl Console {
             }
         }
     }
+    pub(super) fn switch_adapter(&mut self, id: Option<String>) {
+        self.preferred_adapter = id;
+        if self.connected() {
+            self.disconnect("Switching adapter…");
+        }
+        self.auto_connect = true;
+        self.try_connect(true);
+    }
+    pub(super) fn set_crop_mode(&mut self, mode: proto::CropMode) {
+        if self.crop_mode == mode {
+            return;
+        }
+        self.crop_mode = mode;
+        if self.connected() && self.openterface() {
+            self.send(proto::crop_msg(mode));
+            self.cmd(b'v');
+        }
+    }
+    pub(super) fn set_capture_pref(&mut self, pref: crate::capture::CapturePref) {
+        if self.capture_pref == pref {
+            return;
+        }
+        self.capture_pref = pref;
+        if self.connected() && self.openterface() {
+            self.disconnect("Applying capture format…");
+            self.auto_connect = true;
+            self.try_connect(true);
+        }
+    }
+    pub(super) fn set_audio_enabled(&mut self, on: bool) {
+        if on == self.audio_enabled {
+            return;
+        }
+        if !on {
+            if let Some(a) = self.audio.take() {
+                a.stop();
+            }
+            self.audio_enabled = false;
+            self.message = "Audio monitoring muted.".into();
+            return;
+        }
+        let Some(vid) = self.openterface_video_id else {
+            self.message = "Audio monitoring requires an Openterface HDMI/DP adapter.".into();
+            return;
+        };
+        match crate::audio::AudioMonitor::start(vid, self.audio_volume) {
+            Ok(mon) => {
+                self.message = format!("Monitoring audio from {}.", mon.device_name);
+                self.audio = Some(mon);
+                self.audio_enabled = true;
+            }
+            Err(e) => {
+                self.audio_enabled = false;
+                self.message = e;
+            }
+        }
+    }
+    pub(super) fn set_audio_volume(&mut self, vol: f32) {
+        self.audio_volume = vol.clamp(0.0, 1.0);
+        if let Some(a) = &self.audio {
+            a.set_volume(self.audio_volume);
+        }
+    }
+    pub(super) fn step_zoom(&mut self, factor: f32) {
+        let base = match self.zoom {
+            Zoom::Fit => (self.shown_scale / self.ctx.as_ref().map(|c| c.pixels_per_point()).unwrap_or(1.0)).max(0.5),
+            Zoom::Scale(s) => s,
+        };
+        let next = (base * factor).clamp(0.5, 3.0);
+        // Snap cleanly to 100% if within 5%.
+        let next = if (next - 1.0).abs() < 0.05 { 1.0 } else { next };
+        self.zoom = Zoom::Scale(next);
+        self.message = format!("Zoom {}%", (next * 100.0).round() as i32);
+    }
+    pub(super) fn toggle_record_clip(&mut self, ctx: &egui::Context) {
+        if self.recorder.recording {
+            let frames = self.recorder.stop_recording();
+            self.save_clip_async(ctx, frames, "Clip");
+        } else {
+            self.recorder.start_recording();
+            self.message = "Recording screen clip…".into();
+        }
+    }
+    pub(super) fn save_rolling_clip(&mut self, ctx: &egui::Context) {
+        let frames = self.recorder.take_rolling();
+        if frames.is_empty() {
+            self.message = "No rolling clip frames buffered yet (enable Rolling Boot Capture in Settings).".into();
+            return;
+        }
+        self.save_clip_async(ctx, frames, "Boot Clip");
+    }
+    fn save_clip_async(&mut self, ctx: &egui::Context, frames: Vec<crate::clip::ClipFrame>, prefix: &'static str) {
+        if frames.is_empty() {
+            self.message = "No frames were recorded.".into();
+            return;
+        }
+        let path = crate::clip::clip_path(prefix);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = ctx.clone();
+        self.message = format!("Saving {} frames to {}…", frames.len(), path.file_name().unwrap_or_default().to_string_lossy());
+        std::thread::spawn(move || {
+            let res = crate::clip::write_apng(&path, &frames).map(|()| path);
+            let _ = tx.send(res);
+            c.request_repaint();
+        });
+        self.clip_saving = Some(rx);
+    }
+    pub(super) fn type_clipboard(&mut self) {
+        match crate::native::clipboard_text() {
+            Some(text) => {
+                let n = text.chars().count();
+                self.type_out(&text, false);
+                self.message = format!("Typing {n} character(s) from clipboard…");
+            }
+            None => self.message = "Clipboard is empty or has no plain text.".into(),
+        }
+    }
+    pub(super) fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let c = ctx.clone();
+        self.update_status = None;
+        self.message = "Checking GitHub Releases for updates…".into();
+        self.update_rx = Some(crate::update::check_async(move || c.request_repaint()));
+    }
+    fn tick_keep_awake(&mut self) {
+        if !self.keep_awake || !self.connected() || self.st.no_video != 0 {
+            return;
+        }
+        if self.last_jiggle.elapsed() < Duration::from_secs(45) || self.last_send.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        self.last_jiggle = Instant::now();
+        let d = self.jiggle_dir;
+        self.jiggle_dir = -d;
+        let msg = if self.openterface() {
+            proto::mouse_msg_ext(false, self.buttons, d, 0, 0, 0)
+        } else {
+            proto::mouse_msg(false, self.buttons & 7, d, 0, 0)
+        };
+        self.send(msg);
+    }
+    fn maybe_save_window_geometry(&mut self, ctx: &egui::Context) {
+        if self.screenshot.is_some() || self.fullscreen {
+            return;
+        }
+        let (minimized, inner, outer) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.inner_rect, vp.outer_rect)
+        });
+        if minimized {
+            return;
+        }
+        let Some(ir) = inner else { return };
+        let size = [ir.width().round() as i32, ir.height().round() as i32];
+        if size[0] < 640 || size[1] < 420 {
+            return;
+        }
+        let pos = outer.map(|r| [r.min.x.round() as i32, r.min.y.round() as i32]);
+        let cur = (size, pos);
+        if self.last_win_geom.as_ref() == Some(&cur) {
+            return;
+        }
+        // Only write once we've observed an initial geometry and then it changed (or on exit).
+        if self.last_win_geom.is_some() {
+            files::save_window_geometry([size[0] as f32, size[1] as f32], pos.map(|[x, y]| [x as f32, y as f32]));
+        }
+        self.last_win_geom = Some(cur);
+    }
     fn disconnect(&mut self, reason: &str) {
         self.first_seen = None;
         if let Some(d) = self.dongle.take() {
             d.close();
         }
+        if let Some(a) = self.audio.take() {
+            a.stop();
+        }
+        self.audio_enabled = false;
+        self.openterface_video_id = None;
+        self.active_adapter_id = None;
+        self.keep_awake = false;
+        self.recorder.clear();
         self.held.clear();
         self.vmods.clear();
         self.scheduled.clear();
@@ -1213,7 +1497,12 @@ impl Console {
             return;
         }
         // Otherwise copy only the tiles that changed (the lock is held just for that copy).
-        let patches = self.decoder.lock().unwrap().take_patches(size.0, size.1);
+        let mut dec = self.decoder.lock().unwrap();
+        let patches = dec.take_patches(size.0, size.1);
+        if self.st.no_video == 0 && (self.recorder.recording || self.recorder.rolling_enabled) {
+            self.recorder.maybe_sample(&dec.rgba, proto::FB_W, size.0, size.1);
+        }
+        drop(dec);
         if !patches.is_empty() {
             self.fps_count += 1;
         }
@@ -1243,7 +1532,8 @@ impl Console {
     }
 
     // ------------------------------------------------------------ drawing
-    /// Queue key presses that type `text` (each key down, then up 15 ms later).
+    /// Queue key presses that type `text` using the selected target keyboard layout (each key down,
+    /// then up 15 ms later).
     fn type_out(&mut self, text: &str, enter: bool) {
         let mut at = Instant::now();
         let step = Duration::from_millis(15);
@@ -1253,11 +1543,12 @@ impl Console {
         // "aba") so the first tap has cleanly ended before the second begins.
         let min_same_key = if self.openterface() { Duration::from_millis(80) } else { Duration::ZERO };
         let mut last_press: BTreeMap<u8, Instant> = BTreeMap::new();
-        let mut keys: Vec<(u8, bool)> = text.chars().filter_map(proto::hid_for_char).collect();
+        let layout = self.kb_layout;
+        let mut keys: Vec<(u8, u8)> = text.chars().filter_map(|c| proto::hid_for_char_in(c, layout)).collect();
         if enter {
-            keys.push((0x28, false));
+            keys.push((0x28, 0));
         }
-        for (u, shift) in keys {
+        for (u, mods) in keys {
             if let Some(&prev) = last_press.get(&u) {
                 let earliest = prev + min_same_key;
                 if at < earliest {
@@ -1265,12 +1556,20 @@ impl Console {
                 }
             }
             last_press.insert(u, at);
+            let shift = mods & proto::TYPING_SHIFT != 0;
+            let altgr = mods & proto::TYPING_ALTGR != 0;
             if shift {
                 self.scheduled.push((at, proto::key_msg(proto::LSHIFT, true, false)));
             }
+            if altgr {
+                self.scheduled.push((at, proto::key_msg(proto::RALT, true, false)));
+            }
             self.scheduled.push((at, proto::key_msg(u, true, false)));
             at += step;
-            self.scheduled.push((at, proto::key_msg(u, false, !shift)));
+            self.scheduled.push((at, proto::key_msg(u, false, !(shift || altgr))));
+            if altgr {
+                self.scheduled.push((at, proto::key_msg(proto::RALT, false, !shift)));
+            }
             if shift {
                 self.scheduled.push((at, proto::key_msg(proto::LSHIFT, false, true)));
             }
@@ -1284,22 +1583,47 @@ impl Console {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(fill)).show(ctx, |ui| {
             let avail = ui.available_rect_before_wrap();
             let (w, h) = (self.active.0 as f32, self.active.1 as f32);
+            // Pinch or Ctrl/Cmd + scroll zooms continuously (50%–300%) when not typing to server.
+            if live_now && !self.grab.picking && !self.locked {
+                let (zoom_delta, mid_drag) = ctx.input(|i| {
+                    let zd = if !self.kb_focus && i.modifiers.command {
+                        i.raw.events.iter().filter_map(|e| match e {
+                            egui::Event::MouseWheel { delta, .. } if delta.y != 0.0 => Some(delta.y),
+                            _ => None,
+                        }).sum::<f32>()
+                    } else {
+                        0.0
+                    };
+                    let drag = if i.pointer.button_down(egui::PointerButton::Middle) && !self.kb_focus {
+                        i.pointer.delta()
+                    } else {
+                        Vec2::ZERO
+                    };
+                    (zd, drag)
+                });
+                if zoom_delta != 0.0 {
+                    self.step_zoom(if zoom_delta > 0.0 { 1.15 } else { 1.0 / 1.15 });
+                }
+                if mid_drag != Vec2::ZERO && self.zoom != Zoom::Fit {
+                    self.pan += mid_drag;
+                }
+            }
             let s = match self.zoom {
-                Zoom::Fit => (avail.width() / w).min(avail.height() / h).max(0.05),
+                Zoom::Fit => {
+                    self.pan = Vec2::ZERO;
+                    (avail.width() / w).min(avail.height() / h).max(0.05)
+                }
                 Zoom::Scale(s) => s,
             };
             // Snap "fit" to exactly 100% when it's within a hair, for crisp text.
             let s = if (s - 1.0).abs() < 0.02 { 1.0 } else { s };
             self.shown_scale = s * ctx.pixels_per_point();
-            let mut img = Rect::from_center_size(avail.center(), Vec2::new(w * s, h * s));
-            // Bigger than the window (e.g. 100% after the server switched to a larger mode):
-            // keep the left and top edges in view rather than cutting them off.
-            if img.min.x < avail.min.x {
-                img = img.translate(Vec2::new(avail.min.x - img.min.x, 0.0));
-            }
-            if img.min.y < avail.min.y {
-                img = img.translate(Vec2::new(0.0, avail.min.y - img.min.y));
-            }
+            let img_size = Vec2::new(w * s, h * s);
+            let max_pan_x = ((img_size.x - avail.width()) / 2.0).max(0.0);
+            let max_pan_y = ((img_size.y - avail.height()) / 2.0).max(0.0);
+            self.pan.x = self.pan.x.clamp(-max_pan_x, max_pan_x);
+            self.pan.y = self.pan.y.clamp(-max_pan_y, max_pan_y);
+            let img = Rect::from_center_size(avail.center() + self.pan, img_size);
             let resp = ui.allocate_rect(avail, Sense::click_and_drag());
             let p = ui.painter();
             let live = self.connected() && self.st.no_video == 0 && self.texture.is_some();
@@ -1322,9 +1646,27 @@ impl Console {
                 self.cancel_text_grab();
             }
             if self.connected() {
-                let hovering = resp.hovered() && ctx.input(|i| i.pointer.latest_pos()).is_some_and(|q| img.contains(q));
-                if hovering && !self.rel_mode && !grabbing {
-                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                let ptr = ctx.input(|i| i.pointer.latest_pos());
+                let on_ui = ctx.memory(|m| m.any_popup_open()) || self.popup != 0
+                    || ptr.is_some_and(|q| {
+                        [self.bar_rect, self.vkb_rect, self.type_rect, self.grab_rect, if self.popup != 0 { self.popup_rect } else { None }]
+                            .iter()
+                            .flatten()
+                            .any(|r| r.contains(q))
+                    });
+                let hovering = resp.hovered() && !on_ui && ptr.is_some_and(|q| img.contains(q));
+                if hovering && !self.rel_mode && !grabbing && live {
+                    match self.cursor_style {
+                        CursorStyle::System => ctx.set_cursor_icon(egui::CursorIcon::Crosshair),
+                        CursorStyle::Hidden => ctx.set_cursor_icon(egui::CursorIcon::None),
+                        CursorStyle::Dot => {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                            if let Some(q) = ptr {
+                                p.circle_filled(q, 3.0, Color32::from_rgba_unmultiplied(0, 0, 0, 190));
+                                p.circle_filled(q, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
+                            }
+                        }
+                    }
                 }
                 // Clicking the on-screen keyboard doesn't take the keyboard back from the server,
                 // so the real keyboard keeps working alongside it.
@@ -1435,6 +1777,27 @@ impl eframe::App for Console {
             d.paused.store(ctx.input(|i| i.viewport().minimized.unwrap_or(false)), Ordering::Relaxed);
         }
         self.poll_device();
+        self.tick_keep_awake();
+        if let Some(rx) = &self.clip_saving {
+            if let Ok(res) = rx.try_recv() {
+                self.clip_saving = None;
+                self.message = match res {
+                    Ok(path) => format!("Saved clip {}", path.display()),
+                    Err(e) => format!("Couldn't save clip: {e}"),
+                };
+            }
+        }
+        if let Some(rx) = &self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_rx = None;
+                self.message = match &res {
+                    crate::update::UpdateResult::UpToDate(v) => format!("Crash Cart Console v{v} is up to date."),
+                    crate::update::UpdateResult::Available { latest, .. } => format!("Update available: {latest}."),
+                    crate::update::UpdateResult::Error(e) => e.clone(),
+                };
+                self.update_status = Some(res);
+            }
+        }
         self.take_keyboard(ctx);
         self.run_scheduled();
         self.update_texture(ctx);
@@ -1460,6 +1823,7 @@ impl eframe::App for Console {
             self.show_settings = true;
         }
         self.save_prefs();
+        self.maybe_save_window_geometry(ctx);
         self.update_title(ctx);
         self.poll_text_grab(ctx);
         self.text_grab_keys(ctx);
@@ -1473,6 +1837,9 @@ impl eframe::App for Console {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.release_all();
+        if let Some(a) = self.audio.take() {
+            a.stop();
+        }
         if let Some(d) = &self.dongle {
             d.close();
         }

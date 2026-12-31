@@ -67,15 +67,28 @@ impl Console {
         let on = self.connected();
         match a {
             Action::Settings => self.show_settings = true,
+            Action::CheckUpdates => self.start_update_check(ctx),
             Action::Snapshot if on => self.snapshot(),
+            Action::ToggleRecordClip if on => self.toggle_record_clip(ctx),
+            Action::SaveRollingClip if on => self.save_rolling_clip(ctx),
             Action::TypeText if on => {
                 self.show_type = true;
                 self.type_focus = true;
                 self.kb_focus = false;
             }
+            Action::TypeClipboard if on => self.type_clipboard(),
             Action::CopyText if on => self.start_text_grab(ctx),
-            Action::FitWindow => self.zoom = Zoom::Fit,
-            Action::ActualSize => self.zoom = Zoom::Scale(1.0),
+            Action::FitWindow => {
+                self.zoom = Zoom::Fit;
+                self.pan = Vec2::ZERO;
+            }
+            Action::ActualSize => {
+                self.zoom = Zoom::Scale(1.0);
+                self.pan = Vec2::ZERO;
+            }
+            Action::ZoomIn if on => self.step_zoom(1.25),
+            Action::ZoomOut if on => self.step_zoom(0.8),
+            Action::TogglePinToolbar => self.pin_toolbar = !self.pin_toolbar,
             Action::ToggleKeyboard => self.show_keyboard = !self.show_keyboard,
             Action::ToggleFullScreen => {
                 self.fullscreen = !self.fullscreen;
@@ -88,6 +101,16 @@ impl Console {
             Action::ScrollLock if on => self.press_sequence(&[0x47]),
             Action::BootKey(i) if on => self.start_boot_key(i),
             Action::StopBootKey => self.repeat = None,
+            Action::ToggleKeepAwake if on => {
+                self.keep_awake = !self.keep_awake;
+                self.last_jiggle = Instant::now();
+                self.message = if self.keep_awake {
+                    "Keeping server awake (mouse jiggler on).".into()
+                } else {
+                    "Mouse jiggler turned off.".into()
+                };
+            }
+            Action::ToggleAudio if on && self.openterface() => self.set_audio_enabled(!self.audio_enabled),
             Action::AutoAdjust if on && self.openterface() => {
                 self.message = format!("The {}'s picture is digital, so it needs no adjusting.", self.adapter_name());
             }
@@ -117,8 +140,21 @@ impl Console {
             return;
         }
         let now = format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.repeat_key, self.repeat_every, self.mouse_hz, self.sensitivity, self.lefty, self.settings_tab.name()
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.repeat_key,
+            self.repeat_every,
+            self.mouse_hz,
+            self.sensitivity,
+            self.lefty,
+            self.settings_tab.name(),
+            self.kb_layout.code(),
+            self.capture_pref.code(),
+            self.crop_mode.code(),
+            self.cursor_style.code(),
+            self.pin_toolbar,
+            self.recorder.rolling_enabled,
+            self.mask_type_text,
+            self.preferred_adapter.as_deref().unwrap_or(""),
         );
         if now == self.saved_prefs {
             return;
@@ -131,6 +167,14 @@ impl Console {
                 ("tracking_speed", self.sensitivity.to_string()),
                 ("swap_buttons", self.lefty.to_string()),
                 ("settings_pane", self.settings_tab.name().to_string()),
+                ("keyboard_layout", self.kb_layout.code().to_string()),
+                ("capture_pref", self.capture_pref.code().to_string()),
+                ("crop_mode", self.crop_mode.code().to_string()),
+                ("cursor_style", self.cursor_style.code().to_string()),
+                ("pin_toolbar", self.pin_toolbar.to_string()),
+                ("rolling_clip", self.recorder.rolling_enabled.to_string()),
+                ("mask_type_text", self.mask_type_text.to_string()),
+                ("preferred_adapter", self.preferred_adapter.clone().unwrap_or_default()),
             ]);
         }
         self.saved_prefs = now;
@@ -142,9 +186,15 @@ impl Console {
             openterface: self.openterface(),
             drive_on_server: if self.has_drive() { self.st.drive_on_server } else { None },
             fit: self.zoom == Zoom::Fit,
+            actual: matches!(self.zoom, Zoom::Scale(s) if (s - 1.0).abs() < 0.01),
+            pin_toolbar: self.pin_toolbar,
             keyboard: self.show_keyboard,
             fullscreen: self.fullscreen,
             boot_running: self.repeat.is_some(),
+            recording: self.recorder.recording,
+            has_rolling: self.recorder.rolling_count() > 0,
+            keep_awake: self.keep_awake,
+            audio_on: self.audio_enabled,
             caps: self.st.leds & proto::LED_CAPS != 0,
             num: self.st.leds & proto::LED_NUM != 0,
             scroll: self.st.leds & proto::LED_SCROLL != 0,
@@ -158,4 +208,29 @@ impl Console {
         self.repeat = Some((u, every, Instant::now() - every, n.to_string()));
     }
 
+    /// Targeted diagnostic hint shown on the idle screen when a partial device or permission
+    /// issue is detected.
+    pub(super) fn idle_hint(&self) -> Option<String> {
+        if self.connected() {
+            if !self.st.km_okay {
+                return Some("Video connected — waiting for keyboard & mouse USB link to the server.".into());
+            }
+            return None;
+        }
+        let has_video = self.usb_seen.iter().any(|d| d.label.contains("345f:"));
+        let has_serial = self.usb_seen.iter().any(|d| d.label.contains("1a86:fe0c") || d.label.contains("1a86:7523"));
+        if has_video && !has_serial {
+            return Some("Openterface video chip detected, but its keyboard/mouse serial bridge (1a86:fe0c) was not found. Check the host USB cable.".into());
+        }
+        if has_serial && !has_video {
+            return Some("Openterface keyboard/mouse bridge detected, but its HDMI/DP capture chip (345f:2132/2109) was not found.".into());
+        }
+        if !self.adapters.is_empty() {
+            return Some(format!("Detected {} adapter(s): {}", self.adapters.len(), self.adapters.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        if !self.quiet_note.is_empty() {
+            return Some(self.quiet_note.clone());
+        }
+        None
+    }
 }

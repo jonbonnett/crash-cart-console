@@ -335,6 +335,58 @@ pub fn drive_msg(to_server: bool) -> Vec<u8> {
     vec![DRIVE_MSG, to_server as u8]
 }
 
+/// Openterface-only message selecting black-bar cropping for absolute mouse mapping.
+pub const CROP_MSG: u8 = b'C';
+
+/// How Openterface absolute mouse coordinates handle black pillarbox/letterbox bars inside the
+/// capture frame (e.g. a 4:3 VGA BIOS screen inside a 16:9 capture stream).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CropMode {
+    /// Map the full capture frame (0..width, 0..height).
+    Off = 0,
+    /// Auto-detect symmetric black bars on the capture edges and map inside the active video.
+    #[default]
+    Auto = 1,
+    /// Assume a centered 4:3 picture inside a wider capture frame.
+    FourThree = 2,
+}
+
+impl CropMode {
+    pub const ALL: [CropMode; 3] = [CropMode::Auto, CropMode::Off, CropMode::FourThree];
+    pub fn label(self) -> &'static str {
+        match self {
+            CropMode::Auto => "Automatic (detect black bars)",
+            CropMode::Off => "Off (full capture frame)",
+            CropMode::FourThree => "Centered 4:3 area",
+        }
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            CropMode::Auto => "auto",
+            CropMode::Off => "off",
+            CropMode::FourThree => "4:3",
+        }
+    }
+    pub fn from_code(s: &str) -> Self {
+        match s {
+            "off" => CropMode::Off,
+            "4:3" => CropMode::FourThree,
+            _ => CropMode::Auto,
+        }
+    }
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            0 => CropMode::Off,
+            2 => CropMode::FourThree,
+            _ => CropMode::Auto,
+        }
+    }
+}
+
+pub fn crop_msg(mode: CropMode) -> Vec<u8> {
+    vec![CROP_MSG, mode as u8]
+}
+
 pub fn key_msg(usage: u8, down: bool, all_up: bool) -> Vec<u8> {
     vec![b'k', usage, 0, down as u8, all_up as u8]
 }
@@ -429,37 +481,186 @@ pub fn hid_for(key: eframe::egui::Key) -> Option<u8> {
     })
 }
 
+/// Target server keyboard layout used by "Type Text on Server".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum KeyboardLayout {
+    #[default]
+    Us,
+    Uk,
+    De,
+    Fr,
+    CaFr,
+}
+
+impl KeyboardLayout {
+    pub const ALL: [KeyboardLayout; 5] = [
+        KeyboardLayout::Us,
+        KeyboardLayout::Uk,
+        KeyboardLayout::De,
+        KeyboardLayout::Fr,
+        KeyboardLayout::CaFr,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyboardLayout::Us => "US QWERTY",
+            KeyboardLayout::Uk => "UK QWERTY",
+            KeyboardLayout::De => "German QWERTZ",
+            KeyboardLayout::Fr => "French AZERTY",
+            KeyboardLayout::CaFr => "Canadian French",
+        }
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            KeyboardLayout::Us => "us",
+            KeyboardLayout::Uk => "uk",
+            KeyboardLayout::De => "de",
+            KeyboardLayout::Fr => "fr",
+            KeyboardLayout::CaFr => "ca-fr",
+        }
+    }
+    pub fn from_code(s: &str) -> Self {
+        match s {
+            "uk" => KeyboardLayout::Uk,
+            "de" => KeyboardLayout::De,
+            "fr" => KeyboardLayout::Fr,
+            "ca-fr" => KeyboardLayout::CaFr,
+            _ => KeyboardLayout::Us,
+        }
+    }
+}
+
+/// Modifier flags returned by [`hid_for_char_in`].
+pub const TYPING_SHIFT: u8 = 0x01;
+pub const TYPING_ALTGR: u8 = 0x02;
+
 /// HID key and whether Shift is needed to type one character (US layout).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn hid_for_char(c: char) -> Option<(u8, bool)> {
+    let (u, m) = hid_for_char_in(c, KeyboardLayout::Us)?;
+    Some((u, m & TYPING_SHIFT != 0))
+}
+
+/// HID key usage and modifier flags (`TYPING_SHIFT` / `TYPING_ALTGR`) for `c` on `layout`.
+pub fn hid_for_char_in(c: char, layout: KeyboardLayout) -> Option<(u8, u8)> {
+    match layout {
+        KeyboardLayout::Us => hid_us(c),
+        KeyboardLayout::Uk => hid_uk(c),
+        KeyboardLayout::De => hid_de(c),
+        KeyboardLayout::Fr => hid_fr(c),
+        KeyboardLayout::CaFr => hid_ca_fr(c),
+    }
+}
+
+fn hid_us(c: char) -> Option<(u8, u8)> {
     let plain = "abcdefghijklmnopqrstuvwxyz";
     if let Some(i) = plain.find(c) {
-        return Some((0x04 + i as u8, false));
+        return Some((0x04 + i as u8, 0));
     }
     if let Some(i) = plain.to_uppercase().find(c) {
-        return Some((0x04 + i as u8, true));
+        return Some((0x04 + i as u8, TYPING_SHIFT));
     }
     if let Some(i) = "1234567890".find(c) {
-        return Some((0x1E + i as u8, false));
+        return Some((0x1E + i as u8, 0));
     }
     if let Some(i) = "!@#$%^&*()".find(c) {
-        return Some((0x1E + i as u8, true));
+        return Some((0x1E + i as u8, TYPING_SHIFT));
     }
     Some(match c {
-        '\n' => (0x28, false),
-        '\t' => (0x2B, false),
-        ' ' => (0x2C, false),
-        '-' => (0x2D, false), '_' => (0x2D, true),
-        '=' => (0x2E, false), '+' => (0x2E, true),
-        '[' => (0x2F, false), '{' => (0x2F, true),
-        ']' => (0x30, false), '}' => (0x30, true),
-        '\\' => (0x31, false), '|' => (0x31, true),
-        ';' => (0x33, false), ':' => (0x33, true),
-        '\'' => (0x34, false), '"' => (0x34, true),
-        '`' => (0x35, false), '~' => (0x35, true),
-        ',' => (0x36, false), '<' => (0x36, true),
-        '.' => (0x37, false), '>' => (0x37, true),
-        '/' => (0x38, false), '?' => (0x38, true),
+        '\n' => (0x28, 0),
+        '\t' => (0x2B, 0),
+        ' ' => (0x2C, 0),
+        '-' => (0x2D, 0), '_' => (0x2D, TYPING_SHIFT),
+        '=' => (0x2E, 0), '+' => (0x2E, TYPING_SHIFT),
+        '[' => (0x2F, 0), '{' => (0x2F, TYPING_SHIFT),
+        ']' => (0x30, 0), '}' => (0x30, TYPING_SHIFT),
+        '\\' => (0x31, 0), '|' => (0x31, TYPING_SHIFT),
+        ';' => (0x33, 0), ':' => (0x33, TYPING_SHIFT),
+        '\'' => (0x34, 0), '"' => (0x34, TYPING_SHIFT),
+        '`' => (0x35, 0), '~' => (0x35, TYPING_SHIFT),
+        ',' => (0x36, 0), '<' => (0x36, TYPING_SHIFT),
+        '.' => (0x37, 0), '>' => (0x37, TYPING_SHIFT),
+        '/' => (0x38, 0), '?' => (0x38, TYPING_SHIFT),
         _ => return None,
+    })
+}
+
+fn hid_uk(c: char) -> Option<(u8, u8)> {
+    Some(match c {
+        '"' => (0x1F, TYPING_SHIFT),
+        '£' => (0x20, TYPING_SHIFT),
+        '@' => (0x34, TYPING_SHIFT),
+        '#' => (0x32, 0),
+        '~' => (0x32, TYPING_SHIFT),
+        '\\' => (0x64, 0),
+        '|' => (0x64, TYPING_SHIFT),
+        _ => return hid_us(c),
+    })
+}
+
+fn hid_de(c: char) -> Option<(u8, u8)> {
+    Some(match c {
+        'y' => (0x1D, 0), 'Y' => (0x1D, TYPING_SHIFT),
+        'z' => (0x1C, 0), 'Z' => (0x1C, TYPING_SHIFT),
+        '"' => (0x1F, TYPING_SHIFT),
+        '§' => (0x20, TYPING_SHIFT),
+        '&' => (0x23, TYPING_SHIFT),
+        '/' => (0x24, TYPING_SHIFT),
+        '(' => (0x25, TYPING_SHIFT),
+        ')' => (0x26, TYPING_SHIFT),
+        '=' => (0x27, TYPING_SHIFT),
+        '?' => (0x2D, TYPING_SHIFT),
+        '+' => (0x30, 0), '*' => (0x30, TYPING_SHIFT),
+        '#' => (0x32, 0), '\'' => (0x32, TYPING_SHIFT),
+        '-' => (0x38, 0), '_' => (0x38, TYPING_SHIFT),
+        ';' => (0x36, TYPING_SHIFT),
+        ':' => (0x37, TYPING_SHIFT),
+        '<' => (0x64, 0), '>' => (0x64, TYPING_SHIFT), '|' => (0x64, TYPING_ALTGR),
+        '@' => (0x14, TYPING_ALTGR),
+        '{' => (0x24, TYPING_ALTGR), '[' => (0x25, TYPING_ALTGR),
+        ']' => (0x26, TYPING_ALTGR), '}' => (0x27, TYPING_ALTGR),
+        '\\' => (0x2D, TYPING_ALTGR), '~' => (0x30, TYPING_ALTGR),
+        _ => return hid_us(c),
+    })
+}
+
+fn hid_fr(c: char) -> Option<(u8, u8)> {
+    Some(match c {
+        'a' => (0x14, 0), 'A' => (0x14, TYPING_SHIFT),
+        'z' => (0x1A, 0), 'Z' => (0x1A, TYPING_SHIFT),
+        'q' => (0x04, 0), 'Q' => (0x04, TYPING_SHIFT),
+        'w' => (0x1D, 0), 'W' => (0x1D, TYPING_SHIFT),
+        'm' => (0x33, 0), 'M' => (0x33, TYPING_SHIFT),
+        '1'..='9' => (0x1E + (c as u8 - b'1'), TYPING_SHIFT),
+        '0' => (0x27, TYPING_SHIFT),
+        '&' => (0x1E, 0), '"' => (0x20, 0), '\'' => (0x21, 0),
+        '(' => (0x22, 0), '-' => (0x23, 0), '_' => (0x25, 0),
+        ')' => (0x2D, 0), '=' => (0x2E, 0), '+' => (0x2E, TYPING_SHIFT),
+        '#' => (0x20, TYPING_ALTGR), '{' => (0x21, TYPING_ALTGR),
+        '[' => (0x22, TYPING_ALTGR), '|' => (0x23, TYPING_ALTGR),
+        '\\' => (0x25, TYPING_ALTGR), '@' => (0x27, TYPING_ALTGR),
+        ']' => (0x2D, TYPING_ALTGR), '}' => (0x2E, TYPING_ALTGR),
+        '$' => (0x30, 0), '*' => (0x32, 0),
+        ',' => (0x10, 0), '?' => (0x10, TYPING_SHIFT),
+        ';' => (0x36, 0), '.' => (0x36, TYPING_SHIFT),
+        ':' => (0x37, 0), '/' => (0x37, TYPING_SHIFT),
+        '!' => (0x38, 0),
+        '<' => (0x64, 0), '>' => (0x64, TYPING_SHIFT),
+        _ => return hid_us(c),
+    })
+}
+
+fn hid_ca_fr(c: char) -> Option<(u8, u8)> {
+    Some(match c {
+        '#' => (0x35, 0), '|' => (0x35, TYPING_SHIFT),
+        '\\' => (0x35, TYPING_ALTGR),
+        '"' => (0x1F, TYPING_SHIFT), '@' => (0x1F, TYPING_ALTGR),
+        '/' => (0x20, TYPING_SHIFT),
+        '<' => (0x36, TYPING_SHIFT), '>' => (0x37, TYPING_SHIFT),
+        '[' => (0x2F, TYPING_ALTGR), ']' => (0x30, TYPING_ALTGR),
+        '{' => (0x34, TYPING_ALTGR), '}' => (0x32, TYPING_ALTGR),
+        '~' => (0x30, TYPING_ALTGR),
+        '?' => (0x23, TYPING_SHIFT),
+        _ => return hid_us(c),
     })
 }
 

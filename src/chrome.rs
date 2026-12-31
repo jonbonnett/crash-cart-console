@@ -28,6 +28,7 @@ pub(super) enum Icon {
     Advanced,
     Close,
     Drive,
+    Pin,
 }
 
 impl Icon {
@@ -49,6 +50,7 @@ impl Icon {
             Icon::Advanced => &["slider.horizontal.3"],
             Icon::Close => &["xmark.circle.fill"],
             Icon::Drive => &["externaldrive"],
+            Icon::Pin => &["pin"],
         }
     }
 }
@@ -231,7 +233,24 @@ pub(super) fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32, pt: 
             line(Vec2::new(-8.5, -0.5), Vec2::new(8.5, -0.5));
             p.circle_filled(ctr + Vec2::new(5.0, 3.0), 1.1, c);
         }
+        Icon::Pin => {
+            // A simple angled pushpin matching SF Symbols' pin.
+            line(Vec2::new(-1.5, -6.5), Vec2::new(5.5, 0.5));
+            line(Vec2::new(0.0, -5.0), Vec2::new(-3.5, -1.5));
+            line(Vec2::new(4.0, -1.0), Vec2::new(0.5, 2.5));
+            line(Vec2::new(-4.5, -2.5), Vec2::new(1.5, 3.5));
+            line(Vec2::new(-1.5, 1.0), Vec2::new(-6.0, 5.5));
+        }
     }
+}
+
+/// A compact clickable pill badge in the HUD toolbar (mouse mode, lock LEDs, recording, etc.).
+fn status_pill(ui: &mut egui::Ui, label: &str, fill: Color32, fg: Color32, help: &str) -> egui::Response {
+    let b = egui::Button::new(RichText::new(label).size(10.5).color(fg))
+        .fill(fill)
+        .rounding(Rounding::same(5.0))
+        .min_size(Vec2::new(0.0, 20.0));
+    ui.add(b).on_hover_text(help)
 }
 
 /// Name a control we draw ourselves, so VoiceOver can read it.
@@ -417,7 +436,15 @@ impl Console {
         let picking = self.grab.picking;
         let near_top = !self.locked && !picking && pointer.is_some_and(|p| p.y < 72.0);
         let over_bar = !picking && self.bar_rect.is_some_and(|r| pointer.is_some_and(|p| r.expand(12.0).contains(p)));
-        let want = !live || near_top || over_bar || self.popup != 0 || ctx.memory(|m| m.any_popup_open()) || self.show_type || self.repeat.is_some()
+        let want = self.pin_toolbar
+            || !live
+            || near_top
+            || over_bar
+            || self.popup != 0
+            || ctx.memory(|m| m.any_popup_open())
+            || self.show_type
+            || self.repeat.is_some()
+            || self.recorder.recording
             || (self.grab.busy() && !picking);
         if want {
             self.bar_until = Instant::now() + Duration::from_millis(1200);
@@ -452,6 +479,69 @@ impl Console {
                         let note = if !self.connected() && !self.quiet_note.is_empty() { &self.quiet_note } else { &self.message };
                         if !note.is_empty() {
                             status.on_hover_text(note.as_str());
+                        }
+                        if live {
+                            ui.add_space(4.0);
+                            if !self.st.km_okay {
+                                let _ = status_pill(
+                                    ui,
+                                    "No K/M",
+                                    Color32::from_rgba_unmultiplied(255, 159, 10, 55),
+                                    Color32::from_rgb(255, 185, 60),
+                                    "Keyboard and mouse aren't reaching the server — check the USB cable to the server.",
+                                );
+                            }
+                            let (mlabel, mhelp) = if self.rel_mode {
+                                ("Rel", "Relative mouse mode (click to switch to Absolute)")
+                            } else {
+                                ("Abs", "Absolute mouse mode (click to switch to Relative)")
+                            };
+                            if status_pill(ui, mlabel, Color32::from_white_alpha(20), hud_text(), mhelp).clicked() {
+                                self.rel_mode = !self.rel_mode;
+                                if !self.rel_mode {
+                                    self.unlock(ctx);
+                                }
+                                self.send(proto::set_misc_msg("mouseRel", self.rel_mode as i32));
+                            }
+                            for (lbl, bit, act) in [
+                                ("CAPS", proto::LED_CAPS, Action::CapsLock),
+                                ("NUM", proto::LED_NUM, Action::NumLock),
+                                ("SCR", proto::LED_SCROLL, Action::ScrollLock),
+                            ] {
+                                if self.st.leds & bit != 0
+                                    && status_pill(ui, lbl, alpha(accent(), 85), Color32::WHITE, &format!("{lbl} Lock is on — click to toggle")).clicked()
+                                {
+                                    self.run_action(ctx, act);
+                                }
+                            }
+                            if self.keep_awake
+                                && status_pill(
+                                    ui,
+                                    "Awake",
+                                    Color32::from_rgba_unmultiplied(48, 209, 88, 50),
+                                    Color32::from_rgb(90, 230, 125),
+                                    "Keep Server Awake is on (click to turn off)",
+                                )
+                                .clicked()
+                            {
+                                self.run_action(ctx, Action::ToggleKeepAwake);
+                            }
+                            if self.recorder.recording {
+                                let secs = self.recorder.elapsed_secs();
+                                let rec = format!("● Rec {}:{:02}", secs / 60, secs % 60);
+                                if status_pill(
+                                    ui,
+                                    &rec,
+                                    Color32::from_rgb(220, 48, 48),
+                                    Color32::WHITE,
+                                    "Recording screen clip (click to stop and save)",
+                                )
+                                .clicked()
+                                {
+                                    self.run_action(ctx, Action::ToggleRecordClip);
+                                }
+                                ctx.request_repaint_after(Duration::from_millis(500));
+                            }
                         }
                         ui.add_space(6.0);
                         ui.separator();
@@ -505,13 +595,15 @@ impl Console {
                             ui.separator();
                         }
                         let fit = self.zoom == Zoom::Fit;
-                        let (icon, help) = if fit {
-                            (Icon::Fit, "Fit to window (click for actual size)")
-                        } else {
-                            (Icon::ActualSize, "Actual size (click to fit the window)")
+                        let (icon, help) = match self.zoom {
+                            Zoom::Fit => (Icon::Fit, "Fit to window (click for 100%; ⌘-scroll to zoom)".to_string()),
+                            Zoom::Scale(s) => (
+                                Icon::ActualSize,
+                                format!("Zoom {}% (click to fit window; ⌘-scroll to zoom, middle-drag to pan)", (s * 100.0).round() as i32),
+                            ),
                         };
                         let name = if fit { "Actual Size" } else { "Fit to Window" };
-                        if icon_button(ui, icon, name, help, false, true).clicked() {
+                        if icon_button(ui, icon, name, &help, false, true).clicked() {
                             self.run_action(ctx, if fit { Action::ActualSize } else { Action::FitWindow });
                         }
                         let (icon, help) = if self.fullscreen {
@@ -522,6 +614,14 @@ impl Console {
                         let name = if self.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" };
                         if icon_button(ui, icon, name, help, false, true).clicked() {
                             self.run_action(ctx, Action::ToggleFullScreen);
+                        }
+                        let pin_help = if self.pin_toolbar {
+                            "Toolbar pinned (click to auto-hide over live picture)"
+                        } else {
+                            "Pin toolbar so it stays visible over the live picture"
+                        };
+                        if icon_button(ui, Icon::Pin, "Pin Toolbar", pin_help, self.pin_toolbar, true).clicked() {
+                            self.run_action(ctx, Action::TogglePinToolbar);
                         }
                         // Settings live in the app menu (Command-Comma), not in the toolbar.
                         let more = icon_button(ui, Icon::More, "More", "More commands", false, true);
@@ -638,7 +738,7 @@ impl Console {
     fn more_popup(&mut self, ui: &mut egui::Ui, button: &egui::Response) {
         let on = self.connected();
         let ctx = ui.ctx().clone();
-        self.hud_popup(ui, 2, button, 240.0, |this, ui| {
+        self.hud_popup(ui, 2, button, 268.0, |this, ui| {
             // A menu row drawn the way Mac menus draw them: a tick column on the leading side,
             // and the row under the pointer highlighted in the accent colour with white text.
             let item = |ui: &mut egui::Ui, label: &str, enabled: bool, ticked: bool| -> bool {
@@ -674,6 +774,9 @@ impl Console {
             };
             ui.spacing_mut().item_spacing.y = 1.0;
             let mut chosen = None;
+            if item(ui, "Type Clipboard", on, false) {
+                chosen = Some(Action::TypeClipboard);
+            }
             if item(ui, "Send Windows Key", on, false) {
                 chosen = Some(Action::WindowsKey);
             }
@@ -684,6 +787,47 @@ impl Console {
                 }
             }
             ui.separator();
+            if item(ui, "Save Snapshot to Desktop", on, false) {
+                chosen = Some(Action::Snapshot);
+            }
+            let rec_label = if this.recorder.recording {
+                let s = this.recorder.elapsed_secs();
+                format!("Stop & Save Clip ({}:{:02})", s / 60, s % 60)
+            } else {
+                "Start Recording Clip".to_string()
+            };
+            if item(ui, &rec_label, on, this.recorder.recording) {
+                chosen = Some(Action::ToggleRecordClip);
+            }
+            if this.recorder.rolling_enabled || this.recorder.rolling_count() > 0 {
+                let has_roll = on && this.recorder.rolling_count() > 0;
+                if item(ui, "Save Last 15 Seconds", has_roll, false) {
+                    chosen = Some(Action::SaveRollingClip);
+                }
+            }
+            ui.separator();
+            if item(ui, "Zoom In", on, false) {
+                chosen = Some(Action::ZoomIn);
+            }
+            if item(ui, "Zoom Out", on, false) {
+                chosen = Some(Action::ZoomOut);
+            }
+            if item(ui, "Fit to Window", true, this.zoom == Zoom::Fit) {
+                chosen = Some(Action::FitWindow);
+            }
+            if item(ui, "Actual Size (100%)", true, matches!(this.zoom, Zoom::Scale(s) if (s - 1.0).abs() < 0.01)) {
+                chosen = Some(Action::ActualSize);
+            }
+            if item(ui, "Keep Toolbar Visible", true, this.pin_toolbar) {
+                chosen = Some(Action::TogglePinToolbar);
+            }
+            ui.separator();
+            if item(ui, "Keep Server Awake", on, this.keep_awake) {
+                chosen = Some(Action::ToggleKeepAwake);
+            }
+            if this.openterface() && item(ui, "Monitor HDMI/DP Audio", on, this.audio_enabled) {
+                chosen = Some(Action::ToggleAudio);
+            }
             if this.has_drive() {
                 let on_server = this.st.drive_on_server == Some(true);
                 let label = if on_server { "Move USB Drive to This Mac" } else { "Move USB Drive to Server" };
@@ -696,10 +840,28 @@ impl Console {
             if !this.openterface() && item(ui, "Auto-Adjust Picture", on, false) {
                 chosen = Some(Action::AutoAdjust);
             }
-            if item(ui, "Save Snapshot to Desktop", on, false) {
-                chosen = Some(Action::Snapshot);
+            let replug_label = if this.openterface() { "Let Go of All Keys" } else { "Reconnect Keyboard and Mouse" };
+            if item(ui, replug_label, on, false) {
+                chosen = Some(Action::ReplugKeyboard);
+            }
+            if this.adapters.len() > 1 {
+                ui.separator();
+                let mut switch_to = None;
+                for (id, label) in &this.adapters {
+                    let active = this.active_adapter_id.as_deref() == Some(id.as_str());
+                    if item(ui, &format!("Use {label}"), true, active) && !active {
+                        switch_to = Some(id.clone());
+                    }
+                }
+                if let Some(id) = switch_to {
+                    this.switch_adapter(Some(id));
+                    this.popup = 0;
+                }
             }
             ui.separator();
+            if item(ui, "Check for Updates…", this.update_rx.is_none(), false) {
+                chosen = Some(Action::CheckUpdates);
+            }
             if item(ui, "Settings…", true, false) {
                 chosen = Some(Action::Settings);
             }
@@ -719,14 +881,14 @@ impl Console {
     }
 
     /// A HUD popover under the Type Text button: paste text, press Type, and it's typed on the
-    /// server. It looks like the toolbar's other popovers.
+    /// server. Supports password masking, target keyboard layouts, clipboard typing, and saved snippets.
     fn type_box(&mut self, ctx: &egui::Context, bar: Rect) {
         if !self.show_type {
             self.type_rect = None;
             return;
         }
         let button = self.type_button.unwrap_or(bar);
-        let width = 384.0;
+        let width = 420.0;
         let x = Self::clamp_popup_x(ctx, button.center().x, width);
         let can_type = !self.type_text.is_empty() && self.connected();
         let submit_key = can_type && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
@@ -737,32 +899,129 @@ impl Console {
                 hud_style(ui);
                 hud_frame().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                     ui.set_width(width - 24.0);
-                    ui.label(RichText::new("Type Text on Server").font(bold(13.0)).color(hud_text()));
-                    ui.label(RichText::new("Paste or write text. It's typed with a US keyboard layout. Nothing is sent until you click Type.").size(11.0).color(hud_muted()));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Type Text on Server").font(bold(13.0)).color(hud_text()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("type-kb-layout")
+                                .width(126.0)
+                                .selected_text(self.kb_layout.name())
+                                .show_ui(ui, |ui| {
+                                    hud_style(ui);
+                                    for l in proto::KeyboardLayout::ALL {
+                                        ui.selectable_value(&mut self.kb_layout, l, l.name());
+                                    }
+                                });
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Paste or write text. Typed with {} layout. Nothing is sent until you click Type.",
+                            self.kb_layout.name()
+                        ))
+                        .size(11.0)
+                        .color(hud_muted()),
+                    );
                     ui.add_space(2.0);
                     ui.visuals_mut().extreme_bg_color = Color32::from_black_alpha(90);
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(30));
-                    let edit = ui.add(egui::TextEdit::multiline(&mut self.type_text).desired_rows(3).desired_width(f32::INFINITY));
+                    let edit = if self.mask_type_text {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.type_text)
+                                .password(true)
+                                .hint_text("Masked password or secret…")
+                                .desired_width(f32::INFINITY),
+                        )
+                    } else {
+                        ui.add(egui::TextEdit::multiline(&mut self.type_text).desired_rows(3).desired_width(f32::INFINITY))
+                    };
                     if self.type_focus {
                         edit.request_focus();
                         self.type_focus = false;
                     }
-                    checkbox(ui, &mut self.type_enter, "Press Return at the end");
-                    let skipped = self.type_text.chars().filter(|c| proto::hid_for_char(*c).is_none()).count();
+                    ui.horizontal(|ui| {
+                        checkbox(ui, &mut self.type_enter, "Press Return at the end");
+                        ui.add_space(8.0);
+                        checkbox(ui, &mut self.mask_type_text, "Mask text");
+                    });
+                    let skipped = self.type_text.chars().filter(|c| proto::hid_for_char_in(*c, self.kb_layout).is_none()).count();
                     if skipped > 0 {
-                        ui.label(RichText::new(format!("{skipped} character(s) can't be typed and will be skipped.")).size(11.0).color(Color32::from_rgb(255, 159, 10)));
+                        ui.label(RichText::new(format!("{skipped} character(s) can't be typed with {} and will be skipped.", self.kb_layout.name())).size(11.0).color(Color32::from_rgb(255, 159, 10)));
                     }
                     ui.add_space(4.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let clicked = ui.add_enabled(can_type, default_button("Type")).on_hover_text("Type text (⌘Return)").clicked();
-                        if clicked || submit_key {
-                            let text = std::mem::take(&mut self.type_text);
-                            self.type_out(&text, self.type_enter);
+                    ui.horizontal(|ui| {
+                        let clip_btn = egui::Button::new("Type Clipboard").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(0.0, 22.0));
+                        if ui.add_enabled(self.connected(), clip_btn).on_hover_text("Immediately type plain text from your clipboard").clicked() {
+                            self.type_clipboard();
                             self.show_type = false;
                         }
-                        let cancel = egui::Button::new("Cancel").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(72.0, 22.0));
-                        if ui.add(cancel).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.show_type = false;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let clicked = ui.add_enabled(can_type, default_button("Type")).on_hover_text("Type text (⌘Return)").clicked();
+                            if clicked || submit_key {
+                                let text = std::mem::take(&mut self.type_text);
+                                self.type_out(&text, self.type_enter);
+                                self.show_type = false;
+                            }
+                            let cancel = egui::Button::new("Cancel").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(72.0, 22.0));
+                            if ui.add(cancel).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.show_type = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Saved Snippets (click to type; Shift-click to load)").size(11.0).color(hud_muted()));
+                    let mut remove_idx = None;
+                    let mut run_snippet: Option<String> = None;
+                    let mut load_snippet: Option<String> = None;
+                    let shift_down = ui.input(|i| i.modifiers.shift);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for (i, (name, body)) in self.snippets.iter().enumerate() {
+                            let b = egui::Button::new(RichText::new(name).size(11.5).color(hud_text()))
+                                .fill(Color32::from_white_alpha(20))
+                                .rounding(Rounding::same(5.0))
+                                .min_size(Vec2::new(0.0, 22.0));
+                            let resp = ui.add(b).on_hover_text(body.as_str());
+                            if resp.clicked() {
+                                if shift_down || !self.connected() {
+                                    load_snippet = Some(body.clone());
+                                } else {
+                                    run_snippet = Some(body.clone());
+                                }
+                            } else if resp.secondary_clicked() {
+                                remove_idx = Some(i);
+                            }
+                        }
+                    });
+                    if let Some(body) = run_snippet {
+                        self.type_out(&body, self.type_enter);
+                        self.show_type = false;
+                    } else if let Some(body) = load_snippet {
+                        self.type_text = body;
+                    } else if let Some(i) = remove_idx {
+                        self.snippets.remove(i);
+                        files::save_snippets(&self.snippets);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.snippet_name)
+                                .hint_text("Snippet name…")
+                                .desired_width(140.0),
+                        );
+                        let can_save = !self.snippet_name.trim().is_empty() && !self.type_text.is_empty();
+                        let save = egui::Button::new("Save Snippet").fill(Color32::from_rgb(72, 72, 76)).min_size(Vec2::new(0.0, 22.0));
+                        if ui.add_enabled(can_save, save).on_hover_text("Save current text as a reusable snippet (right-click any snippet to remove)").clicked() {
+                            let name = self.snippet_name.trim().to_string();
+                            let body = self.type_text.clone();
+                            if let Some(existing) = self.snippets.iter_mut().find(|(n, _)| n == &name) {
+                                existing.1 = body;
+                            } else {
+                                self.snippets.push((name, body));
+                            }
+                            self.snippet_name.clear();
+                            files::save_snippets(&self.snippets);
                         }
                     });
                 });
@@ -1033,6 +1292,16 @@ impl Console {
                 ui.add(egui::Slider::new(&mut self.sensitivity, 0.25..=3.0).show_value(false));
             });
             form_note(ui, "Click the picture to capture the mouse; press left Control-Option-Shift to release it.");
+        } else {
+            form_row(ui, "Pointer over video:", |ui| {
+                egui::ComboBox::from_id_salt("cursor-style")
+                    .selected_text(self.cursor_style.label())
+                    .show_ui(ui, |ui| {
+                        for c in CursorStyle::ALL {
+                            ui.selectable_value(&mut self.cursor_style, c, c.label());
+                        }
+                    });
+            });
         }
         form_row(ui, "", |ui| {
             checkbox(ui, &mut self.lefty, "Swap left and right buttons");
@@ -1045,6 +1314,16 @@ impl Console {
             });
         });
         form_separator(ui);
+        form_row(ui, "Target keyboard:", |ui| {
+            egui::ComboBox::from_id_salt("kb-layout")
+                .selected_text(self.kb_layout.name())
+                .show_ui(ui, |ui| {
+                    for l in proto::KeyboardLayout::ALL {
+                        ui.selectable_value(&mut self.kb_layout, l, l.name());
+                    }
+                });
+        });
+        form_note(ui, "Used by Type Text and Type Clipboard when sending punctuation to the server.");
         form_row(ui, "One-tap key:", |ui| {
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("bk").width(80.0).selected_text(REPEAT_KEYS[self.repeat_key].0).show_ui(ui, |ui| {
@@ -1061,11 +1340,66 @@ impl Console {
             });
         });
         form_note(ui, "The default for the One-Tap Key button (the pointing finger) in the toolbar, used while the server restarts.");
+        form_separator(ui);
+        form_row(ui, "Session:", |ui| {
+            checkbox(ui, &mut self.pin_toolbar, "Keep toolbar visible over live picture");
+            checkbox(ui, &mut self.recorder.rolling_enabled, "Keep a rolling 15-second boot capture buffer");
+            let mut awake = self.keep_awake;
+            if checkbox(ui, &mut awake, "Keep server awake (subtle mouse jiggler)").changed() {
+                self.keep_awake = awake;
+                self.last_jiggle = Instant::now();
+            }
+        });
+        if self.openterface() {
+            form_separator(ui);
+            form_row(ui, "HDMI/DP audio:", |ui| {
+                let mut audio_on = self.audio_enabled;
+                if checkbox(ui, &mut audio_on, "Monitor server audio through this Mac").changed() {
+                    self.set_audio_enabled(audio_on);
+                }
+                if self.audio_enabled {
+                    let mut vol = self.audio_volume;
+                    if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).text("Volume").show_value(false)).changed() {
+                        self.set_audio_volume(vol);
+                    }
+                }
+            });
+        }
     }
 
     fn settings_picture(&mut self, ui: &mut egui::Ui) {
         if self.openterface() {
-            form_note(ui, &format!("The {}'s picture is digital, so it needs no adjusting.", self.adapter_name()));
+            form_note(ui, &format!("The {}'s picture is digital, so it needs no analog tuning.", self.adapter_name()));
+            ui.add_space(6.0);
+            form_row(ui, "Capture format:", |ui| {
+                let mut pref = self.capture_pref;
+                egui::ComboBox::from_id_salt("capture-pref")
+                    .selected_text(pref.label())
+                    .show_ui(ui, |ui| {
+                        for p in crate::capture::CapturePref::ALL {
+                            ui.selectable_value(&mut pref, p, p.label());
+                        }
+                    });
+                if pref != self.capture_pref {
+                    self.set_capture_pref(pref);
+                }
+            });
+            form_note(ui, "Sharp prefers uncompressed YUV for crisp BIOS and console text; Smooth prefers high-FPS MJPEG.");
+            form_separator(ui);
+            form_row(ui, "Absolute mouse area:", |ui| {
+                let mut mode = self.crop_mode;
+                egui::ComboBox::from_id_salt("crop-mode")
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in proto::CropMode::ALL {
+                            ui.selectable_value(&mut mode, m, m.label());
+                        }
+                    });
+                if mode != self.crop_mode {
+                    self.set_crop_mode(mode);
+                }
+            });
+            form_note(ui, "When a 4:3 BIOS or console screen sits inside a 16:9 capture with black bars, Automatic maps mouse clicks inside the active picture.");
             return;
         }
         let on = self.connected();
@@ -1241,9 +1575,11 @@ impl Console {
             )).size(11.0).color(if fpga { muted() } else { warn() }));
         });
         form_separator(ui);
+        self.adapter_selector(ui);
         self.usb_devices(ui);
         form_note(ui, "The dongle shows as 152a:8460 (an Openterface KVM-Go as 1a86:fe0c plus 345f:2132 or 345f:2109). If it isn't listed, try a powered hub or a port on the Mac itself.");
         self.adapter_details(ui, "Dongle:");
+        self.updates_row(ui);
     }
 
     /// Settings → Advanced with an Openterface: it has no picture engine, firmware files or
@@ -1266,9 +1602,46 @@ impl Console {
             form_note(ui, "The keyboard and mouse aren't reaching the server yet. Check the KVM-Go's USB cable to the server.");
         }
         form_separator(ui);
+        self.adapter_selector(ui);
         self.usb_devices(ui);
         form_note(ui, "The KVM-Go shows as two devices: its video (345f:2132, or 345f:2109 on some models) and its keyboard and mouse (1a86:fe0c).");
         self.adapter_details(ui, "KVM:");
+        self.updates_row(ui);
+    }
+
+    fn adapter_selector(&mut self, ui: &mut egui::Ui) {
+        if self.adapters.len() <= 1 && self.preferred_adapter.is_none() {
+            return;
+        }
+        let current_label = match &self.preferred_adapter {
+            None => "Automatic (first detected)".to_string(),
+            Some(id) => self
+                .adapters
+                .iter()
+                .find(|(aid, _)| aid == id)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| id.clone()),
+        };
+        let mut next: Option<Option<String>> = None;
+        form_row(ui, "Adapter:", |ui| {
+            egui::ComboBox::from_id_salt("adapter-select")
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(self.preferred_adapter.is_none(), "Automatic (first detected)").clicked() {
+                        next = Some(None);
+                    }
+                    for (id, label) in &self.adapters {
+                        let sel = self.preferred_adapter.as_deref() == Some(id.as_str());
+                        if ui.selectable_label(sel, label).clicked() {
+                            next = Some(Some(id.clone()));
+                        }
+                    }
+                });
+        });
+        if let Some(choice) = next {
+            self.switch_adapter(choice);
+        }
+        form_separator(ui);
     }
 
     fn usb_devices(&mut self, ui: &mut egui::Ui) {
@@ -1278,7 +1651,9 @@ impl Console {
                 ui.label(if d.ours { t.color(good()) } else if d.same_maker { t.color(accent()) } else { t.color(muted()) });
             }
             if ui.add(push_button("Scan Again")).clicked() {
-                self.usb_seen = usbdev::scan().1;
+                let (found, seen) = usbdev::scan_all();
+                self.usb_seen = seen;
+                self.adapters = found.into_iter().map(|f| (f.id(), f.label())).collect();
             }
         });
     }
@@ -1296,6 +1671,38 @@ impl Console {
                 });
             });
         }
+    }
+
+    fn updates_row(&mut self, ui: &mut egui::Ui) {
+        form_separator(ui);
+        let ctx = ui.ctx().clone();
+        form_row(ui, "Updates:", |ui| {
+            ui.horizontal(|ui| {
+                let checking = self.update_rx.is_some();
+                let label = if checking { "Checking…" } else { "Check for Updates…" };
+                if ui.add_enabled(!checking, push_button(label)).clicked() {
+                    self.start_update_check(&ctx);
+                }
+                ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(11.0).color(muted()));
+            });
+            match self.update_status.clone() {
+                Some(crate::update::UpdateResult::UpToDate(v)) => {
+                    ui.label(RichText::new(format!("You're up to date (v{v}).")).size(11.0).color(good()));
+                }
+                Some(crate::update::UpdateResult::Available { latest, url }) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Update available: {latest}")).size(11.0).color(accent()));
+                        if ui.add(push_button("Open Release Page")).clicked() {
+                            native::open_url(&url);
+                        }
+                    });
+                }
+                Some(crate::update::UpdateResult::Error(e)) => {
+                    ui.label(RichText::new(e).size(11.0).color(warn()));
+                }
+                None => {}
+            }
+        });
     }
 
     // ------------------------------------------------------------ alert
@@ -1361,7 +1768,7 @@ impl Console {
     /// plus a Connect button when there's something to do.
     pub(super) fn idle_view(&mut self, ctx: &egui::Context, p: &egui::Painter, r: Rect) {
         p.rect_filled(r, Rounding::ZERO, bg());
-        let c = r.center() - Vec2::new(0.0, 30.0);
+        let c = r.center() - Vec2::new(0.0, 44.0);
         draw_icon(p, Rect::from_center_size(c - Vec2::new(0.0, 40.0), Vec2::new(84.0, 64.0)), Icon::Display, tertiary(), 56.0);
         let connected = self.connected();
         let (title, sub) = if connected {
@@ -1373,17 +1780,41 @@ impl Console {
         };
         p.text(c + Vec2::new(0.0, 16.0), egui::Align2::CENTER_CENTER, title, bold(17.0), text());
         p.text(c + Vec2::new(0.0, 40.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(13.0), muted());
+        let hint = self.idle_hint();
+        let cam_denied = self.overlay.as_deref().is_some_and(|m| m.contains("Camera"));
         egui::Area::new(egui::Id::new("idle-action"))
-            .fixed_pos(c + Vec2::new(-60.0, 60.0))
+            .fixed_pos(c + Vec2::new(-220.0, 60.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                ui.set_width(120.0);
+                ui.set_width(440.0);
                 ui.vertical_centered(|ui| {
+                    if let Some(h) = &hint {
+                        ui.add(egui::Label::new(RichText::new(h).size(11.5).color(warn())).wrap());
+                        ui.add_space(6.0);
+                    }
                     if connected || self.auto_connect {
                         ui.add(egui::Spinner::new().size(16.0).color(muted()));
-                    } else if ui.add(default_button("Connect")).clicked() {
-                        self.run_action(ctx, Action::Connect);
+                        ui.add_space(8.0);
                     }
+                    ui.horizontal(|ui| {
+                        let w = if connected { 110.0 } else { 220.0 };
+                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                        if !connected {
+                            if self.auto_connect {
+                                if ui.add(push_button("Scan Again")).clicked() {
+                                    self.try_connect(true);
+                                }
+                            } else if ui.add(default_button("Connect")).clicked() {
+                                self.run_action(ctx, Action::Connect);
+                            }
+                        }
+                        if ui.add(push_button("Settings…")).clicked() {
+                            self.run_action(ctx, Action::Settings);
+                        }
+                        if cam_denied && ui.add(push_button("Open Camera Privacy…")).clicked() {
+                            native::open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera");
+                        }
+                    });
                 });
             });
     }

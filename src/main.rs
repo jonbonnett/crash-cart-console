@@ -12,9 +12,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // Linux builds (for tests and screenshots) have no camera code, so parts go unused there.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
 #[path = "capture/mod.rs"]
 mod capture;
+mod audio;
+mod clip;
 mod console;
 mod files;
 // The Windows keyboard hook's key handling (tested everywhere, used on Windows).
@@ -30,6 +32,7 @@ mod proto;
 // see the Windows look on a Mac.
 #[cfg_attr(any(windows, feature = "fluent-preview"), path = "fluent/theme.rs")]
 mod theme;
+mod update;
 mod usbdev;
 #[cfg(windows)]
 mod winkeys;
@@ -92,10 +95,18 @@ fn main() -> eframe::Result<()> {
     let quit_at = args.quit_after.map(|s| Instant::now() + Duration::from_secs(s));
     let screenshot = args.screenshot;
 
+    let (saved_size, saved_pos) = if screenshot.is_none() {
+        files::saved_window_geometry()
+    } else {
+        (None, None)
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Crash Cart Console")
-        .with_inner_size([1000.0, 700.0])
+        .with_inner_size(saved_size.unwrap_or([1000.0, 700.0]))
         .with_min_inner_size([640.0, 420.0]);
+    if let Some(pos) = saved_pos {
+        viewport = viewport.with_position(pos);
+    }
     // Our own icon for the Dock or taskbar while running (otherwise the toolkit shows its
     // default "e").
     #[cfg(any(windows, feature = "fluent-preview"))]
