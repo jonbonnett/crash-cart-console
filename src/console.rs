@@ -144,6 +144,8 @@ pub struct Console {
     fy: f32,
     dz: i32,
     wheel_acc: f32,
+    dh: i32,
+    hpan_acc: f32,
     last_send: Instant,
     mouse_hz: u32,
     sensitivity: f32,
@@ -252,6 +254,8 @@ impl Console {
             fy: 0.0,
             dz: 0,
             wheel_acc: 0.0,
+            dh: 0,
+            hpan_acc: 0.0,
             last_send: Instant::now(),
             mouse_hz: files::saved::<u32>("mouse_hz").filter(|hz| [60, 125, 250].contains(hz)).unwrap_or(125),
             sensitivity: files::saved::<f32>("tracking_speed").map(|v| v.clamp(0.25, 3.0)).unwrap_or(1.0),
@@ -1052,14 +1056,26 @@ impl Console {
             return;
         }
         self.last_send = Instant::now();
+        let opf = self.openterface();
         if self.rel_mode {
-            self.send(proto::mouse_msg(false, self.buttons, self.dx, self.dy, self.dz));
+            let msg = if opf {
+                proto::mouse_msg_ext(false, self.buttons, self.dx, self.dy, self.dz, self.dh)
+            } else {
+                proto::mouse_msg(false, self.buttons & 7, self.dx, self.dy, self.dz)
+            };
+            self.send(msg);
             self.dx = 0;
             self.dy = 0;
         } else {
-            self.send(proto::mouse_msg(true, self.buttons, self.pos.0, self.pos.1, self.dz));
+            let msg = if opf {
+                proto::mouse_msg_ext(true, self.buttons, self.pos.0, self.pos.1, self.dz, self.dh)
+            } else {
+                proto::mouse_msg(true, self.buttons & 7, self.pos.0, self.pos.1, self.dz)
+            };
+            self.send(msg);
         }
         self.dz = 0;
+        self.dh = 0;
         self.pending = false;
     }
     fn mouse(&mut self, ctx: &egui::Context, resp: &egui::Response, img: Rect) {
@@ -1073,30 +1089,39 @@ impl Console {
                 return;
             }
         }
-        let (pointer, down, raw, scroll) = ctx.input(|i| {
+        let opf = self.openterface();
+        let (pointer, down, raw, scroll, hscroll) = ctx.input(|i| {
             let mut b = 0u8;
             if i.pointer.button_down(egui::PointerButton::Primary) { b |= 1; }
             if i.pointer.button_down(egui::PointerButton::Secondary) { b |= 2; }
             if i.pointer.button_down(egui::PointerButton::Middle) { b |= 4; }
+            if opf {
+                if i.pointer.button_down(egui::PointerButton::Extra1) { b |= 8; }
+                if i.pointer.button_down(egui::PointerButton::Extra2) { b |= 16; }
+            }
             let raw: Vec2 = i.raw.events.iter().filter_map(|e| match e {
                 egui::Event::MouseMoved(d) => Some(*d),
                 _ => None,
             }).fold(Vec2::ZERO, |a, d| a + d);
             // A mouse wheel reports whole lines (one per notch); count each as a full notch here.
             // Trackpads report points, which add up as before.
-            let wheel: f32 = i.raw.events.iter().filter_map(|e| match e {
-                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => Some(delta.y * 100.0),
-                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => Some(delta.y),
+            let (wheel, hwheel) = i.raw.events.iter().filter_map(|e| match e {
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => {
+                    Some((delta.y * 100.0, delta.x * 100.0))
+                }
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => {
+                    Some((delta.y, delta.x))
+                }
                 _ => None,
-            }).sum();
-            (i.pointer.latest_pos(), b, raw, wheel)
+            }).fold((0.0f32, 0.0f32), |(wy, wx), (dy, dx)| (wy + dy, wx + dx));
+            (i.pointer.latest_pos(), b, raw, wheel, hwheel)
         });
         let on_bar = ctx.memory(|m| m.any_popup_open()) || self.popup != 0
             || pointer.is_some_and(|p| [self.bar_rect, self.vkb_rect, self.type_rect, self.grab_rect, if self.popup != 0 { self.popup_rect } else { None }].iter().flatten().any(|r| r.contains(p)));
         let over = (pointer.is_some_and(|p| img.contains(p)) && !on_bar) || self.locked;
         let mut b = if over || resp.dragged() { down } else { 0 };
         if self.lefty {
-            b = (b & 4) | ((b & 1) << 1) | ((b & 2) >> 1);
+            b = (b & !3) | ((b & 1) << 1) | ((b & 2) >> 1);
         }
         if self.rel_mode {
             if !self.locked {
@@ -1133,6 +1158,19 @@ impl Console {
             } else if scroll.abs() >= 50.0 {
                 self.wheel_acc = 0.0;
                 self.dz -= scroll.signum() as i32 * 120;
+                self.pending = true;
+            }
+        }
+        if over && opf && hscroll != 0.0 {
+            self.hpan_acc += hscroll;
+            let notches = (self.hpan_acc / 100.0).trunc();
+            if notches != 0.0 {
+                self.hpan_acc -= notches * 100.0;
+                self.dh -= notches as i32 * 120; // egui +x = content right = pan left (negative)
+                self.pending = true;
+            } else if hscroll.abs() >= 50.0 {
+                self.hpan_acc = 0.0;
+                self.dh -= hscroll.signum() as i32 * 120;
                 self.pending = true;
             }
         }

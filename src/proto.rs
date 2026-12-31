@@ -345,6 +345,14 @@ pub fn mouse_msg(abs: bool, buttons: u8, x: i32, y: i32, dz: i32) -> Vec<u8> {
     vec![b'm', abs as u8, buttons, x[0], x[1], y[0], y[1], z[0], z[1]]
 }
 
+/// Extended mouse message for Openterface (`openterface.rs`), appending horizontal pan (`dh`,
+/// 120 per notch, positive = pan right) and allowing Back (`0x08`) / Forward (`0x10`) button bits.
+pub fn mouse_msg_ext(abs: bool, buttons: u8, x: i32, y: i32, dz: i32, dh: i32) -> Vec<u8> {
+    let c = |v: i32| (v.clamp(-32768, 32767) as i16).to_be_bytes();
+    let (x, y, z, h) = (c(x), c(y), c(dz), c(dh));
+    vec![b'm', abs as u8, buttons, x[0], x[1], y[0], y[1], z[0], z[1], h[0], h[1]]
+}
+
 pub fn set_misc_msg(name: &str, value: i32) -> Vec<u8> {
     let v = if value < 0 { value + 256 } else { value };
     vec![b'y', misc_index(name), (v & 0xFF) as u8]
