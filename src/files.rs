@@ -102,6 +102,97 @@ pub fn save_position(mode: &str, x: i32, y: i32) {
     write_pref(&format!("pos_{mode}"), &format!("{x},{y}"));
 }
 
+/// Last remembered window `(inner_size, outer_position)`.
+pub fn saved_window_geometry() -> (Option<[f32; 2]>, Option<[f32; 2]>) {
+    let size = read_pref("win_size").and_then(|s| {
+        let (w, h) = s.split_once(',')?;
+        let w: f32 = w.trim().parse().ok()?;
+        let h: f32 = h.trim().parse().ok()?;
+        (w >= 640.0 && h >= 420.0 && w <= 7680.0 && h <= 4320.0).then_some([w, h])
+    });
+    let pos = read_pref("win_pos").and_then(|s| {
+        let (x, y) = s.split_once(',')?;
+        let x: f32 = x.trim().parse().ok()?;
+        let y: f32 = y.trim().parse().ok()?;
+        ((-4000.0..=8000.0).contains(&x) && (-4000.0..=4000.0).contains(&y)).then_some([x, y])
+    });
+    (size, pos)
+}
+
+pub fn save_window_geometry(size: [f32; 2], pos: Option<[f32; 2]>) {
+    let mut pairs = vec![("win_size", format!("{:.0},{:.0}", size[0], size[1]))];
+    if let Some([x, y]) = pos {
+        pairs.push(("win_pos", format!("{:.0},{:.0}", x, y)));
+    }
+    save_many(&pairs);
+}
+
+/// Default crash-cart command snippets shown before the user customizes their list.
+pub fn default_snippets() -> Vec<(String, String)> {
+    vec![
+        ("IP addresses".into(), "ip -br a\n".into()),
+        ("Boot errors".into(), "journalctl -xb -p err\n".into()),
+        ("Disk usage".into(), "df -h\n".into()),
+        ("Failed services".into(), "systemctl --failed\n".into()),
+    ]
+}
+
+fn escape_snippet(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+        .replace('|', "\\p")
+}
+
+fn unescape_snippet(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('p') => out.push('|'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn saved_snippets() -> Vec<(String, String)> {
+    let Some(raw) = read_pref("snippets") else {
+        return default_snippets();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(";;")
+        .filter_map(|entry| {
+            let (name, text) = entry.split_once('|')?;
+            Some((unescape_snippet(name), unescape_snippet(text)))
+        })
+        .collect()
+}
+
+pub fn save_snippets(items: &[(String, String)]) {
+    let encoded = items
+        .iter()
+        .map(|(n, t)| format!("{}|{}", escape_snippet(n), escape_snippet(t)))
+        .collect::<Vec<_>>()
+        .join(";;");
+    write_pref("snippets", &encoded);
+}
+
 fn has_fpga(dir: &Path) -> bool {
     dir.join(FPGA_FILE).is_file()
 }

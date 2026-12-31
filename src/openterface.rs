@@ -63,19 +63,27 @@ pub fn is_part(vendor: u16, product: u16, all: &[(u16, u16)]) -> bool {
 /// The KVM-Go's own keyboard-and-mouse chip: only Openterface uses this id.
 const KVM_GO_HID: (u16, u16) = (0x1A86, 0xFE0C);
 
-/// Finds an Openterface among the USB devices the computer sees.
-pub fn find(all: &[(u16, u16)]) -> Option<Found> {
-    // The KVM-Go's own chip first; a CH340 only stands in for the Mini-KVM's.
+/// Finds all Openterface adapters among the USB devices the computer sees.
+pub fn find_all(all: &[(u16, u16)]) -> Vec<Found> {
     let hid = HID_CHIPS.iter().find(|h| all.contains(h)).copied();
-    if let Some((v, p, model)) = VIDEO_CHIPS.iter().find(|c| all.contains(&(c.0, c.1))) {
-        return Some(Found { model, video: (*v, *p), hid });
+    let mut out = Vec::new();
+    for &(v, p, model) in VIDEO_CHIPS {
+        if all.contains(&(v, p)) {
+            out.push(Found { model, video: (v, p), hid });
+        }
     }
     // A KVM-Go whose video chip has an id we don't know yet: its keyboard chip is enough to
     // know it's there, and its camera is found by its maker (product 0 = any).
-    if hid == Some(KVM_GO_HID) {
-        return Some(Found { model: "KVM-Go", video: (0x345F, 0), hid });
+    if out.is_empty() && hid == Some(KVM_GO_HID) {
+        out.push(Found { model: "KVM-Go", video: (0x345F, 0), hid });
     }
-    None
+    out
+}
+
+/// Finds an Openterface among the USB devices the computer sees.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn find(all: &[(u16, u16)]) -> Option<Found> {
+    find_all(all).into_iter().next()
 }
 
 // ---------------------------------------------------------------- CH9329 serial protocol
@@ -219,16 +227,34 @@ struct Keys {
     down: Vec<(u8, Instant)>,
     /// How long a tap holds its key down.
     hold: Duration,
+    /// Stock WCH CH9329 chips (Mini-KVM) can drop Alt/GUI bits in the modifier byte; keep
+    /// Ctrl/Shift in byte 0 and also expand active modifiers to `0xE0..=0xE7` in the 6-key slots.
+    ch9329_mod_workaround: bool,
 }
 
 impl Default for Keys {
     fn default() -> Self {
-        Keys { mods: 0, down: Vec::new(), hold: TAP_HOLD }
+        Keys { mods: 0, down: Vec::new(), hold: TAP_HOLD, ch9329_mod_workaround: false }
     }
 }
 
 impl Keys {
     fn report(&self) -> Vec<u8> {
+        if self.ch9329_mod_workaround && self.mods != 0 {
+            let mut slots = Vec::with_capacity(6);
+            for bit in 0..8u8 {
+                if self.mods & (1 << bit) != 0 && slots.len() < 6 {
+                    slots.push(0xE0 + bit);
+                }
+            }
+            let room = 6 - slots.len();
+            let skip = self.down.len().saturating_sub(room);
+            for k in self.down.iter().skip(skip) {
+                slots.push(k.0);
+            }
+            // Keep LCtrl|LShift|RCtrl|RShift (0x33) in byte 0 as well.
+            return ch9329::keyboard(self.mods & 0x33, &slots);
+        }
         let keys: Vec<u8> = self.down.iter().map(|k| k.0).collect();
         // A report holds six keys; the most recent six win.
         let skip = keys.len().saturating_sub(6);
@@ -302,13 +328,29 @@ fn hpan(dh: i32) -> i8 {
     n.clamp(-127, 127) as i8
 }
 
-/// Scales a position on the picture (0..size) to the chip's 0..=4095.
-fn scale(v: i32, size: u32) -> u16 {
+/// Scales a position on the picture (offset..offset+size) to the chip's 0..=4095.
+fn scale_in(v: i32, offset: u32, size: u32) -> u16 {
     if size <= 1 {
         return 0;
     }
-    let v = v.clamp(0, size as i32 - 1) as u32;
+    let v = (v - offset as i32).clamp(0, size as i32 - 1) as u32;
     (v * ch9329::ABS_MAX / (size - 1)) as u16
+}
+
+/// Active content rect `(x, y, w, h)` inside a capture frame for absolute mouse scaling.
+fn active_bounds(size: (u32, u32), crop: proto::CropMode, detected: Option<(u32, u32, u32, u32)>) -> (u32, u32, u32, u32) {
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return (0, 0, w, h);
+    }
+    match crop {
+        proto::CropMode::Off => (0, 0, w, h),
+        proto::CropMode::Auto => detected.unwrap_or((0, 0, w, h)),
+        proto::CropMode::FourThree => {
+            let aw = (h * 4 / 3).min(w);
+            ((w - aw) / 2, 0, aw, h)
+        }
+    }
 }
 
 /// Cap on split relative packets emitted from a single mouse flush (up to ±1016 counts).
@@ -317,15 +359,21 @@ const MAX_REL_PACKETS: usize = 8;
 /// Turns one of the app's messages into the chip's frames (key and mouse messages only).
 #[cfg(test)]
 fn translate(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
-    translate_at(msg, keys, size, Instant::now(), false)
+    translate_at(msg, keys, (0, 0, size.0, size.1), Instant::now(), false)
 }
 
 #[cfg(test)]
 fn translate_ext(msg: &[u8], keys: &mut Keys, size: (u32, u32)) -> Vec<Vec<u8>> {
-    translate_at(msg, keys, size, Instant::now(), true)
+    translate_at(msg, keys, (0, 0, size.0, size.1), Instant::now(), true)
 }
 
-fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant, mouse_ext: bool) -> Vec<Vec<u8>> {
+fn translate_at(
+    msg: &[u8],
+    keys: &mut Keys,
+    bounds: (u32, u32, u32, u32),
+    now: Instant,
+    mouse_ext: bool,
+) -> Vec<Vec<u8>> {
     match msg {
         [b'k', usage, _meta, down, all_up] => keys.apply(*usage, *down != 0, *all_up != 0, now).into_iter().collect(),
         [b'm', abs, buttons, x0, x1, y0, y1, z0, z1] | [b'm', abs, buttons, x0, x1, y0, y1, z0, z1, _, _] => {
@@ -334,10 +382,11 @@ fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant, mou
             let w = wheel(i16::from_be_bytes([*z0, *z1]) as i32);
             let h = if msg.len() >= 11 { hpan(i16::from_be_bytes([msg[9], msg[10]]) as i32) } else { 0 };
             if *abs != 0 {
+                let (ax, ay) = (scale_in(x, bounds.0, bounds.2), scale_in(y, bounds.1, bounds.3));
                 let frame = if mouse_ext {
-                    ch9329::mouse_abs_ext(*buttons, scale(x, size.0), scale(y, size.1), w, h)
+                    ch9329::mouse_abs_ext(*buttons, ax, ay, w, h)
                 } else {
-                    ch9329::mouse_abs(*buttons, scale(x, size.0), scale(y, size.1), w)
+                    ch9329::mouse_abs(*buttons, ax, ay, w)
                 };
                 return vec![frame];
             }
@@ -372,12 +421,12 @@ fn translate_at(msg: &[u8], keys: &mut Keys, size: (u32, u32), now: Instant, mou
 fn expire_and_translate(
     msg: &[u8],
     keys: &mut Keys,
-    size: (u32, u32),
+    bounds: (u32, u32, u32, u32),
     now: Instant,
     mouse_ext: bool,
 ) -> Vec<Vec<u8>> {
     let mut frames: Vec<Vec<u8>> = keys.expire(now).into_iter().collect();
-    let next = translate_at(msg, keys, size, now, mouse_ext);
+    let next = translate_at(msg, keys, bounds, now, mouse_ext);
     // Avoid sending an identical empty keyboard report twice when "all keys up" lands on the
     // same tick as the last tap expiring.
     if next.len() == 1 && frames.last() == next.first() {
@@ -519,6 +568,11 @@ impl Port {
     fn set_dtr(&mut self) {
         let _ = self.0.write_data_terminal_ready(true);
     }
+    fn pulse_rts(&mut self) {
+        let _ = self.0.write_request_to_send(false);
+        thread::sleep(Duration::from_millis(25));
+        let _ = self.0.write_request_to_send(true);
+    }
     fn clear(&mut self) {
         let _ = self.0.clear(serialport::ClearBuffer::All);
     }
@@ -557,8 +611,8 @@ mod winport {
     use std::sync::Arc;
     use std::time::Duration;
     use windows_sys::Win32::Devices::Communication::{
-        EscapeCommFunction, GetCommState, PurgeComm, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY,
-        ONESTOPBIT, PURGE_RXCLEAR, PURGE_TXCLEAR, SETDTR,
+        EscapeCommFunction, GetCommState, PurgeComm, SetCommState, SetCommTimeouts, CLRRTS, COMMTIMEOUTS, DCB,
+        NOPARITY, ONESTOPBIT, PURGE_RXCLEAR, PURGE_TXCLEAR, SETDTR, SETRTS,
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_PENDING, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
@@ -659,6 +713,12 @@ mod winport {
 
         pub fn set_dtr(&mut self) {
             unsafe { EscapeCommFunction(self.h.0, SETDTR) };
+        }
+
+        pub fn pulse_rts(&mut self) {
+            unsafe { EscapeCommFunction(self.h.0, CLRRTS) };
+            std::thread::sleep(Duration::from_millis(25));
+            unsafe { EscapeCommFunction(self.h.0, SETRTS) };
         }
 
         pub fn clear(&mut self) {
@@ -876,9 +936,75 @@ fn read_info(info: &mut ChipInfo, d: &[u8]) {
     }
 }
 
+/// Spawns the serial reader thread for `r`; returns a per-reader stop flag so silent serial
+/// reconnects can retire the old reader without tearing down video.
+#[allow(clippy::too_many_arguments)]
+fn spawn_reader(
+    mut r: Port,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    chip: Arc<Mutex<ChipInfo>>,
+    wake: Waker,
+    etx: std::sync::mpsc::Sender<DevEvent>,
+    key_acks: Arc<AckSignal>,
+    mouse_acks: Arc<AckSignal>,
+    reader_failed: Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let reader_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ra = reader_alive.clone();
+    thread::spawn(move || {
+        let mut parser = ch9329::Parser::default();
+        let mut buf = [0u8; 256];
+        while alive.load(Ordering::SeqCst) && ra.load(Ordering::SeqCst) {
+            match r.read(&mut buf) {
+                Ok(n) => {
+                    for (cmd, data) in parser.push(&buf[..n]) {
+                        if cmd == ch9329::KEYBOARD | 0x80 && data.first() == Some(&0) {
+                            key_acks.notify();
+                        } else if (cmd == ch9329::MOUSE_ABS | 0x80 || cmd == ch9329::MOUSE_REL | 0x80)
+                            && data.first() == Some(&0)
+                        {
+                            mouse_acks.notify();
+                        } else if cmd == ch9329::GET_INFO | 0x80 {
+                            // Handles both solicited GET_INFO replies and unsolicited 0x81
+                            // connection-status pushes from newer KVM-Go firmware.
+                            let mut c = chip.lock().unwrap();
+                            let before = (c.leds, c.server_connected, c.capabilities);
+                            read_info(&mut c, &data);
+                            if (c.leds, c.server_connected, c.capabilities) != before {
+                                wake();
+                            }
+                        } else if cmd == ch9329::DRIVE | 0x80 {
+                            if let Some(&side) = data.first() {
+                                if side <= 1 {
+                                    let _ = etx.send(DevEvent::Drive(side == ch9329::DRIVE_TO_SERVER));
+                                    wake();
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => {
+                    if ra.load(Ordering::SeqCst) {
+                        reader_failed.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    reader_alive
+}
+
 /// Opens an Openterface: the picture through the system's camera support, the keyboard and
 /// mouse through the chip's serial port. Returns a `Dongle` the console drives as usual.
-pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Result<Dongle, String> {
+pub fn open(
+    found: &Found,
+    pref: capture::CapturePref,
+    initial_crop: proto::CropMode,
+    decoder: Arc<Mutex<TileDecoder>>,
+    wake: Waker,
+) -> Result<Dongle, String> {
     let (dongle, rx, etx, alive) = Dongle::other(Kind::Openterface, found.model);
     let video = Arc::new(VideoState::default());
     decoder.lock().unwrap().reset_partial();
@@ -887,8 +1013,9 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
     let chip = Arc::new(Mutex::new(ChipInfo::default()));
     let mut port = None;
     let mut port_baud = BAUD;
-    let chip_note = match found.hid.and_then(find_port) {
-        Some(name) => match open_port(&name) {
+    let mut port_name = found.hid.and_then(find_port);
+    let chip_note = match &port_name {
+        Some(name) => match open_port(name) {
             Ok((p, info, baud, moved)) => {
                 let quiet = if info.answered { "" } else { " (not answering yet)" };
                 let moved = if moved { ", moved up from its factory 9600" } else { "" };
@@ -919,71 +1046,22 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
 
     // The picture. It runs on its own thread (the camera can take a moment to start, and a
     // Mac may first ask the user for permission); problems come back as events.
-    capture::start(found.video, decoder, video.clone(), dongle.paused.clone(), alive.clone(), etx.clone(), wake.clone());
+    capture::start(found.video, pref, decoder, video.clone(), dongle.paused.clone(), alive.clone(), etx.clone(), wake.clone());
 
     // Keyboard and mouse reports the chip has taken (it answers each one); tracked so dropped
     // keyboard reports and mouse clicks can be retried and mouse motion paces itself to the
     // chip's drain rate instead of overrunning it.
     let key_acks = Arc::new(AckSignal::default());
     let mouse_acks = Arc::new(AckSignal::default());
-
-    // Replies from the chip.
-    let reader = match &port {
-        Some(p) => p.try_clone().ok(),
-        None => None,
-    };
-    if let Some(mut r) = reader {
-        let alive = alive.clone();
-        let chip = chip.clone();
-        let gone = gone.clone();
-        let wake = wake.clone();
-        let etx = etx.clone();
-        let key_acks = key_acks.clone();
-        let mouse_acks = mouse_acks.clone();
-        thread::spawn(move || {
-            let mut parser = ch9329::Parser::default();
-            let mut buf = [0u8; 256];
-            while alive.load(Ordering::SeqCst) {
-                match r.read(&mut buf) {
-                    Ok(n) => {
-                        for (cmd, data) in parser.push(&buf[..n]) {
-                            if cmd == ch9329::KEYBOARD | 0x80 && data.first() == Some(&0) {
-                                key_acks.notify();
-                            } else if (cmd == ch9329::MOUSE_ABS | 0x80 || cmd == ch9329::MOUSE_REL | 0x80)
-                                && data.first() == Some(&0)
-                            {
-                                mouse_acks.notify();
-                            } else if cmd == ch9329::GET_INFO | 0x80 {
-                                // Handles both solicited GET_INFO replies and unsolicited 0x81
-                                // connection-status pushes from newer KVM-Go firmware.
-                                let mut c = chip.lock().unwrap();
-                                let before = (c.leds, c.server_connected, c.capabilities);
-                                read_info(&mut c, &data);
-                                if (c.leds, c.server_connected, c.capabilities) != before {
-                                    wake();
-                                }
-                            } else if cmd == ch9329::DRIVE | 0x80 {
-                                if let Some(&side) = data.first() {
-                                    if side <= 1 {
-                                        let _ = etx.send(DevEvent::Drive(side == ch9329::DRIVE_TO_SERVER));
-                                        wake();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(e) => {
-                        gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
-                        break;
-                    }
-                }
-            }
-        });
-    }
+    let reader_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader_alive = port.as_ref().and_then(|p| p.try_clone().ok()).map(|r| {
+        spawn_reader(r, alive.clone(), chip.clone(), wake.clone(), etx.clone(), key_acks.clone(), mouse_acks.clone(), reader_failed.clone())
+    });
 
     // The app's messages, turned into the chip's.
     let has_drive = found.hid == Some(KVM_GO_HID);
+    let hid_id = found.hid;
+    let stock_ch9329 = found.hid.is_some() && found.hid != Some(KVM_GO_HID);
     {
         let alive = alive.clone();
         let model = found.model;
@@ -991,15 +1069,79 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
         thread::spawn(move || {
             let mut port = port;
             // A tap counts from when the chip has the whole report.
-            let mut keys = Keys { hold: TAP_HOLD + wire_time(14, port_baud), ..Default::default() };
+            let mut keys = Keys {
+                hold: TAP_HOLD + wire_time(14, port_baud),
+                ch9329_mod_workaround: stock_ch9329,
+                ..Default::default()
+            };
             let mut state = WriterState::default();
+            let mut crop = initial_crop;
             let mut prev_mouse_ext = chip.lock().unwrap().mouse_ext();
             let mut last_info = Instant::now() - Duration::from_secs(10);
             let mut last_drive = Instant::now() - Duration::from_secs(10);
             let mut pending_move: Option<Vec<u8>> = None;
             let mut stashed: VecDeque<Vec<u8>> = VecDeque::new();
-            let move_gap = mouse_move_gap(port_baud);
+            let mut move_gap = mouse_move_gap(port_baud);
+
+            let recover_serial = |port: &mut Option<Port>,
+                                      reader_alive: &mut Option<Arc<std::sync::atomic::AtomicBool>>,
+                                      port_name: &mut Option<String>,
+                                      port_baud: &mut u32,
+                                      move_gap: &mut Duration,
+                                      keys: &mut Keys,
+                                      state: &mut WriterState|
+             -> bool {
+                if let Some(ra) = reader_alive.take() {
+                    ra.store(false, Ordering::SeqCst);
+                }
+                if let Some(p) = port.as_mut() {
+                    p.pulse_rts();
+                }
+                *port = None;
+                reader_failed.store(false, Ordering::SeqCst);
+                for _attempt in 0..3 {
+                    if !alive.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                    let candidate = hid_id.and_then(find_port).or_else(|| port_name.clone());
+                    let Some(name) = candidate else { continue };
+                    if let Ok((p, info, baud, _)) = open_port(&name) {
+                        *chip.lock().unwrap() = info;
+                        *port_name = Some(name.clone());
+                        *port_baud = baud;
+                        *move_gap = mouse_move_gap(baud);
+                        keys.hold = TAP_HOLD + wire_time(14, baud);
+                        state.key_unanswered = 0;
+                        state.mouse_unanswered = 0;
+                        *reader_alive = p.try_clone().ok().map(|r| {
+                            spawn_reader(
+                                r,
+                                alive.clone(),
+                                chip.clone(),
+                                wake.clone(),
+                                etx.clone(),
+                                key_acks.clone(),
+                                mouse_acks.clone(),
+                                reader_failed.clone(),
+                            )
+                        });
+                        *port = Some(p);
+                        let _ = etx.send(DevEvent::Log(format!("Reconnected Openterface serial port on {name} at {baud} baud.")));
+                        wake();
+                        return true;
+                    }
+                }
+                false
+            };
+
             while alive.load(Ordering::SeqCst) {
+                if reader_failed.swap(false, Ordering::SeqCst) && port.is_some()
+                    && !recover_serial(&mut port, &mut reader_alive, &mut port_name, &mut port_baud, &mut move_gap, &mut keys, &mut state)
+                {
+                    gone("The Openterface's keyboard and mouse port closed.".into());
+                    return;
+                }
                 let next_move_due = pending_move
                     .as_ref()
                     .and_then(|_| state.last_mouse_at.map(|t| t + move_gap));
@@ -1084,8 +1226,9 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                     frames.push(ch9329::mouse_rel_ext(kept, 0, 0, 0, 0));
                 }
                 prev_mouse_ext = mouse_ext;
+                let bounds = active_bounds(video.size(), crop, video.active_rect());
                 match msg.first().copied() {
-                    Some(b'k') | Some(b'm') => frames.extend(expire_and_translate(&msg, &mut keys, video.size(), now, mouse_ext)),
+                    Some(b'k') | Some(b'm') => frames.extend(expire_and_translate(&msg, &mut keys, bounds, now, mouse_ext)),
                     _ => frames.extend(keys.expire(now)),
                 }
                 match msg.first().copied() {
@@ -1120,8 +1263,11 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                         frames.push(ch9329::drive(side));
                         frames.push(ch9329::drive(ch9329::DRIVE_QUERY));
                     }
+                    Some(proto::CROP_MSG) if msg.len() >= 2 => {
+                        crop = proto::CropMode::from_byte(msg[1]);
+                    }
                     Some(b'v') => {
-                        let _ = etx.send(DevEvent::Versions(details(model, &video, &chip.lock().unwrap())));
+                        let _ = etx.send(DevEvent::Versions(details(model, &video, &chip.lock().unwrap(), crop)));
                         wake();
                     }
                     // Settings the dongle keeps; only the mouse mode matters here.
@@ -1133,10 +1279,15 @@ pub fn open(found: &Found, decoder: Arc<Mutex<TileDecoder>>, wake: Waker) -> Res
                 }
                 if let Some(p) = &mut port {
                     if let Err(e) = write_frames(p, frames, &key_acks, &mouse_acks, answered, mouse_ext, &mut state, port_baud) {
-                        gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
-                        return;
+                        if !recover_serial(&mut port, &mut reader_alive, &mut port_name, &mut port_baud, &mut move_gap, &mut keys, &mut state) {
+                            gone(format!("The Openterface's keyboard and mouse port closed ({e})."));
+                            return;
+                        }
                     }
                 }
+            }
+            if let Some(ra) = reader_alive.take() {
+                ra.store(false, Ordering::SeqCst);
             }
             if let Some(p) = &mut port {
                 let _ = p.write_all(&keys.clear());
@@ -1310,14 +1461,21 @@ fn status(video: &VideoState, chip: &ChipInfo, misc: [u8; 9], have_port: bool) -
 }
 
 /// Rows for Settings → Advanced.
-fn details(model: &str, video: &VideoState, chip: &ChipInfo) -> Vec<(String, String)> {
+fn details(model: &str, video: &VideoState, chip: &ChipInfo, crop: proto::CropMode) -> Vec<(String, String)> {
     let mut rows = vec![("Model".to_string(), format!("Openterface {model}"))];
     if let Some(n) = video.camera_name() {
         rows.push(("Video".into(), n));
     }
     let (w, h) = video.size();
     if w > 0 {
-        rows.push(("Capture".into(), format!("{w} × {h} at up to {:.0} fps", video.rate())));
+        let fmt = video.pixel_format().map(|f| format!(" ({f})")).unwrap_or_default();
+        rows.push(("Capture".into(), format!("{w} × {h} at up to {:.0} fps{fmt}", video.rate())));
+    }
+    if let Some((cx, cy, cw, ch)) = video.active_rect() {
+        rows.push((
+            "Active area".into(),
+            format!("{cw} × {ch} at ({cx}, {cy}) · {}", crop.label()),
+        ));
     }
     if chip.answered {
         let chip_ver = if chip.fw_version > 0 {
@@ -1678,22 +1836,23 @@ mod tests {
     #[test]
     fn expiring_tap_is_not_dropped_by_concurrent_mouse_or_key_up() {
         let t = Instant::now();
+        let b = (0, 0, 1920, 1080);
         let mut keys = Keys::default();
-        assert_eq!(expire_and_translate(&proto::key_msg(0x04, true, false), &mut keys, (1920, 1080), t, false).len(), 1);
+        assert_eq!(expire_and_translate(&proto::key_msg(0x04, true, false), &mut keys, b, t, false).len(), 1);
         // Mouse move arriving right when the tap expires must send the key-up report AND the mouse move.
-        let frames = expire_and_translate(&proto::mouse_msg(false, 0, 5, 0, 0), &mut keys, (1920, 1080), t + TAP_HOLD, false);
+        let frames = expire_and_translate(&proto::mouse_msg(false, 0, 5, 0, 0), &mut keys, b, t + TAP_HOLD, false);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], ch9329::keyboard(0, &[]));
         assert_eq!(frames[1][3], ch9329::MOUSE_REL);
 
         // An ignored key-up arriving right when the tap expires must still send the expiry's key-up report.
-        expire_and_translate(&proto::key_msg(0x05, true, false), &mut keys, (1920, 1080), t, false);
-        let frames = expire_and_translate(&proto::key_msg(0x05, false, false), &mut keys, (1920, 1080), t + TAP_HOLD, false);
+        expire_and_translate(&proto::key_msg(0x05, true, false), &mut keys, b, t, false);
+        let frames = expire_and_translate(&proto::key_msg(0x05, false, false), &mut keys, b, t + TAP_HOLD, false);
         assert_eq!(frames, vec![ch9329::keyboard(0, &[])]);
 
         // Re-pressing the same key at expiry sends the release first, then the fresh press.
-        expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t, false);
-        let frames = expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, (1920, 1080), t + TAP_HOLD, false);
+        expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, b, t, false);
+        let frames = expire_and_translate(&proto::key_msg(0x06, true, false), &mut keys, b, t + TAP_HOLD, false);
         assert_eq!(frames, vec![ch9329::keyboard(0, &[]), ch9329::keyboard(0, &[0x06])]);
     }
 
@@ -1774,6 +1933,26 @@ mod tests {
         // Legacy firmware receives mode byte 0x02/0x01 and masks buttons to Left/Right/Middle.
         let f = translate(&proto::mouse_msg_ext(true, 0x19, 0, 0, 0, 240), &mut k, (1920, 1080));
         assert_eq!(&f[0][5..7], &[0x02, 0x01]);
+    }
+
+    #[test]
+    fn active_bounds_and_ch9329_modifier_workaround() {
+        // Centered 4:3 inside 1920x1080 is 1440x1080 at x=240.
+        let b = active_bounds((1920, 1080), proto::CropMode::FourThree, None);
+        assert_eq!(b, (240, 0, 1440, 1080));
+        assert_eq!(scale_in(240, b.0, b.2), 0);
+        assert_eq!(scale_in(240 + 1439, b.0, b.2), 4095);
+        assert_eq!(active_bounds((1920, 1080), proto::CropMode::Auto, Some((200, 0, 1520, 1080))), (200, 0, 1520, 1080));
+        assert_eq!(active_bounds((1920, 1080), proto::CropMode::Off, Some((200, 0, 1520, 1080))), (0, 0, 1920, 1080));
+
+        // Stock CH9329 workaround keeps Ctrl/Shift in byte 0 and expands Alt/Win into 0xE0..0xE7 slots.
+        let t = Instant::now();
+        let mut k = Keys { ch9329_mod_workaround: true, ..Default::default() };
+        k.apply(proto::LCTRL, true, false, t);
+        k.apply(proto::LALT, true, false, t);
+        let rep = body(&k.apply(0x4C, true, false, t));
+        assert_eq!(rep[0], 0x01, "only Ctrl stays in modifier byte");
+        assert_eq!(&rep[2..5], &[proto::LCTRL, proto::LALT, 0x4C]);
     }
 
 }

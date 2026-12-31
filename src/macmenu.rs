@@ -10,12 +10,19 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Settings,
+    CheckUpdates,
     Snapshot,
+    ToggleRecordClip,
+    SaveRollingClip,
     TypeText,
+    TypeClipboard,
     /// Text from Screen: read the text in part of the picture and copy it.
     CopyText,
     FitWindow,
     ActualSize,
+    ZoomIn,
+    ZoomOut,
+    TogglePinToolbar,
     ToggleKeyboard,
     ToggleFullScreen,
     CtrlAltDel,
@@ -25,6 +32,8 @@ pub enum Action {
     ScrollLock,
     BootKey(usize),
     StopBootKey,
+    ToggleKeepAwake,
+    ToggleAudio,
     AutoAdjust,
     /// Openterface KVM-Go: move its USB drive to the other side.
     ToggleDrive,
@@ -40,9 +49,15 @@ pub struct MenuState {
     pub openterface: bool,
     pub drive_on_server: Option<bool>,
     pub fit: bool,
+    pub actual: bool,
+    pub pin_toolbar: bool,
     pub keyboard: bool,
     pub fullscreen: bool,
     pub boot_running: bool,
+    pub recording: bool,
+    pub has_rolling: bool,
+    pub keep_awake: bool,
+    pub audio_on: bool,
     /// Caps / Num / Scroll Lock lights, as the server reports them.
     pub caps: bool,
     pub num: bool,
@@ -60,8 +75,13 @@ mod imp {
         items: Vec<(String, Action)>,
         fit: CheckMenuItem,
         actual: CheckMenuItem,
+        pin_toolbar: CheckMenuItem,
         keyboard: MenuItem,
         fullscreen: MenuItem,
+        record_clip: MenuItem,
+        save_rolling: MenuItem,
+        keep_awake: CheckMenuItem,
+        audio: CheckMenuItem,
         locks: [CheckMenuItem; 3],
         server_items: Vec<MenuItem>,
         auto: MenuItem,
@@ -81,9 +101,15 @@ mod imp {
                 m
             };
             let settings = item("Settings…", Action::Settings, Some(Accelerator::new(Some(Modifiers::META), Code::Comma)));
+            let check_updates = item("Check for Updates…", Action::CheckUpdates, None);
             let snapshot = item("Save Snapshot to Desktop", Action::Snapshot, None);
+            let record_clip = item("Start Recording Clip", Action::ToggleRecordClip, None);
+            let save_rolling = item("Save Last 15 Seconds", Action::SaveRollingClip, None);
             let type_text = item("Type Text on Server…", Action::TypeText, None);
+            let type_clipboard = item("Type Clipboard on Server", Action::TypeClipboard, None);
             let copy_text = item("Copy Text from Screen", Action::CopyText, None);
+            let zoom_in = item("Zoom In", Action::ZoomIn, None);
+            let zoom_out = item("Zoom Out", Action::ZoomOut, None);
             let ctrl_alt_del = item("Send Ctrl-Alt-Delete", Action::CtrlAltDel, None);
             let win = item("Send Windows Key", Action::WindowsKey, None);
             let drive = item("Move USB Drive to Server", Action::ToggleDrive, None);
@@ -107,7 +133,10 @@ mod imp {
                 m
             };
             let fit = check("Fit to Window", Action::FitWindow);
-            let actual = check("Actual Size", Action::ActualSize);
+            let actual = check("Actual Size (100%)", Action::ActualSize);
+            let pin_toolbar = check("Keep Toolbar Visible", Action::TogglePinToolbar);
+            let keep_awake = check("Keep Server Awake (Mouse Jiggler)", Action::ToggleKeepAwake);
+            let audio = check("Monitor HDMI/DP Audio", Action::ToggleAudio);
             // Ticked while the server's keyboard light is on.
             let caps = check("Caps Lock", Action::CapsLock);
             let num = check("Num Lock", Action::NumLock);
@@ -122,6 +151,7 @@ mod imp {
             };
             let app = Submenu::with_items("Crash Cart Console", true, &[
                 &PredefinedMenuItem::about(Some("About Crash Cart Console"), Some(about)),
+                &check_updates,
                 &PredefinedMenuItem::separator(),
                 &settings,
                 &PredefinedMenuItem::separator(),
@@ -133,7 +163,12 @@ mod imp {
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::quit(None),
             ]).ok()?;
-            let file = Submenu::with_items("File", true, &[&snapshot]).ok()?;
+            let file = Submenu::with_items("File", true, &[
+                &snapshot,
+                &PredefinedMenuItem::separator(),
+                &record_clip,
+                &save_rolling,
+            ]).ok()?;
             let edit = Submenu::with_items("Edit", true, &[
                 &PredefinedMenuItem::copy(None),
                 &PredefinedMenuItem::paste(None),
@@ -141,11 +176,15 @@ mod imp {
                 &PredefinedMenuItem::separator(),
                 &copy_text,
                 &type_text,
+                &type_clipboard,
             ]).ok()?;
             let view = Submenu::with_items("View", true, &[
                 &fit,
                 &actual,
+                &zoom_in,
+                &zoom_out,
                 &PredefinedMenuItem::separator(),
+                &pin_toolbar,
                 &keyboard,
                 &PredefinedMenuItem::separator(),
                 &fullscreen,
@@ -165,8 +204,10 @@ mod imp {
                 &scroll,
                 &PredefinedMenuItem::separator(),
                 &boot,
+                &keep_awake,
                 &PredefinedMenuItem::separator(),
                 &drive,
+                &audio,
                 &auto,
                 &replug,
                 &PredefinedMenuItem::separator(),
@@ -190,15 +231,20 @@ mod imp {
                 c.request_repaint();
             }));
 
-            let mut server_items = vec![ctrl_alt_del, win, replug, type_text, copy_text, snapshot];
+            let mut server_items = vec![ctrl_alt_del, win, replug, type_text, type_clipboard, copy_text, snapshot, zoom_in, zoom_out];
             server_items.extend(boot_items);
             Some(MacMenu {
                 _menu: menu,
                 items,
                 fit,
                 actual,
+                pin_toolbar,
                 keyboard,
                 fullscreen,
+                record_clip,
+                save_rolling,
+                keep_awake,
+                audio,
                 locks: [caps, num, scroll],
                 server_items,
                 auto,
@@ -226,10 +272,18 @@ mod imp {
                 return;
             }
             self.fit.set_checked(s.fit);
-            self.actual.set_checked(!s.fit);
+            self.actual.set_checked(s.actual);
+            self.pin_toolbar.set_checked(s.pin_toolbar);
             // Show/hide and enter/exit items say what choosing them will do.
             self.keyboard.set_text(if s.keyboard { "Hide Keyboard" } else { "Show Keyboard" });
             self.fullscreen.set_text(if s.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" });
+            self.record_clip.set_enabled(s.connected);
+            self.record_clip.set_text(if s.recording { "Stop Recording Clip" } else { "Start Recording Clip" });
+            self.save_rolling.set_enabled(s.connected && s.has_rolling);
+            self.keep_awake.set_enabled(s.connected);
+            self.keep_awake.set_checked(s.keep_awake);
+            self.audio.set_enabled(s.connected && s.openterface);
+            self.audio.set_checked(s.audio_on);
             for m in &self.server_items {
                 m.set_enabled(s.connected);
             }

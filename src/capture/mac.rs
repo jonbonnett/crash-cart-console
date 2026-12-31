@@ -2,7 +2,7 @@
 //! The first time, macOS asks the user whether Crash Cart Console may use the camera (the
 //! Openterface counts as one); the app's Info.plist says why it asks.
 
-use super::{is_device, Failure, Sink};
+use super::{is_device, CapturePref, Failure, Sink};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -13,7 +13,7 @@ use objc2_av_foundation::{
     AVCaptureOutput, AVCaptureSession, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVFrameRateRange, AVMediaTypeVideo,
 };
-use objc2_core_media::{CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_media::{CMFormatDescriptionGetMediaSubType, CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -124,14 +124,25 @@ fn find(id: (u16, u16)) -> Option<Retained<AVCaptureDevice>> {
     })
 }
 
-type Choice = (Retained<AVCaptureDeviceFormat>, Retained<AVFrameRateRange>, u32, u32);
+type Choice = (Retained<AVCaptureDeviceFormat>, Retained<AVFrameRateRange>, u32, u32, &'static str);
 
-/// The largest picture the app can show (up to 1920 x 1600), at the highest frame rate it
-/// comes in.
-fn best_format(device: &AVCaptureDevice) -> Option<Choice> {
-    let mut best: Option<(Choice, f64)> = None;
+fn subtype_info(fourcc: u32) -> (&'static str, bool) {
+    match &fourcc.to_be_bytes() {
+        b"yuvs" => ("YUY2", true),
+        b"2vuy" => ("UYVY", true),
+        b"420v" | b"420f" => ("NV12", true),
+        b"BGRA" => ("BGRA", true),
+        b"dmb1" | b"jpeg" => ("MJPEG", false),
+        _ => ("Video", false),
+    }
+}
+
+/// The best capture format (up to 1920 x 1600) according to `pref`.
+fn best_format(device: &AVCaptureDevice, pref: CapturePref) -> Option<Choice> {
+    let mut best: Option<(Choice, (u8, u32, u32))> = None;
     for f in unsafe { device.formats() }.iter() {
-        let dims = unsafe { CMVideoFormatDescriptionGetDimensions(&f.formatDescription()) };
+        let desc = unsafe { f.formatDescription() };
+        let dims = unsafe { CMVideoFormatDescriptionGetDimensions(&desc) };
         let (w, h) = (dims.width.max(0) as u32, dims.height.max(0) as u32);
         if w == 0 || h == 0 || w as usize > crate::proto::FB_W || h as usize > crate::proto::FB_H {
             continue;
@@ -143,18 +154,22 @@ fn best_format(device: &AVCaptureDevice) -> Option<Choice> {
             continue;
         };
         let fps = unsafe { range.maxFrameRate() };
-        let better = match &best {
-            None => true,
-            Some(((_, _, bw, bh), bf)) => (w * h, fps) > (bw * bh, *bf),
+        let (label, raw) = subtype_info(unsafe { CMFormatDescriptionGetMediaSubType(&desc) });
+        let area = w * h;
+        let fps_i = (fps * 100.0).round() as u32;
+        let key = match pref {
+            CapturePref::Auto => (0, area, fps_i),
+            CapturePref::Sharp => (u8::from(raw), area, fps_i),
+            CapturePref::Smooth => (u8::from(!raw), fps_i, area),
         };
-        if better {
-            best = Some(((f, range, w, h), fps));
+        if best.as_ref().is_none_or(|(_, bk)| key > *bk) {
+            best = Some(((f, range, w, h, label), key));
         }
     }
     best.map(|(c, _)| c)
 }
 
-pub fn run(id: (u16, u16), sink: &Sink, alive: &AtomicBool) -> Result<(), Failure> {
+pub fn run(id: (u16, u16), pref: CapturePref, sink: &Sink, alive: &AtomicBool) -> Result<(), Failure> {
     permission(alive)?;
     if !alive.load(Ordering::SeqCst) {
         return Ok(());
@@ -191,12 +206,13 @@ pub fn run(id: (u16, u16), sink: &Sink, alive: &AtomicBool) -> Result<(), Failur
         session.addOutput(&output);
         // After adding the input, so the session doesn't put its own preset back.
         let mut size = (0, 0, 0.0);
-        if let Some((format, range, w, h)) = best_format(&device) {
+        if let Some((format, range, w, h, label)) = best_format(&device, pref) {
             if device.lockForConfiguration().is_ok() {
                 device.setActiveFormat(&format);
                 device.setActiveVideoMinFrameDuration(range.minFrameDuration());
                 device.unlockForConfiguration();
                 size = (w, h, range.maxFrameRate());
+                sink.state.set_pixel_format(label);
             }
         }
         session.commitConfiguration();

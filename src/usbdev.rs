@@ -207,6 +207,22 @@ pub enum Found {
     Openterface(crate::openterface::Found),
 }
 
+impl Found {
+    /// Stable identifier used to remember or pick a specific adapter when multiple are plugged in.
+    pub fn id(&self) -> String {
+        match self {
+            Found::StarTech(d) => format!("startech:{:04x}:{:04x}:{:?}", d.vendor_id(), d.product_id(), d.port_chain()),
+            Found::Openterface(f) => format!("openterface:{:04x}:{:04x}", f.video.0, f.video.1),
+        }
+    }
+    /// Short human-readable label for adapter switchers.
+    pub fn label(&self) -> String {
+        match self {
+            Found::StarTech(_) => "StarTech Crash Cart (152a:8460)".into(),
+            Found::Openterface(f) => format!("Openterface {} ({:04x}:{:04x})", f.model, f.video.0, f.video.1),
+        }
+    }
+}
 
 /// One USB device the computer sees, for the "USB devices" list in Settings.
 #[derive(Clone)]
@@ -216,13 +232,13 @@ pub struct Seen {
     pub same_maker: bool,
 }
 
-/// Every USB device the computer sees, wherever it is plugged in (directly or behind any
-/// number of hubs), plus the adapter if it's among them (the StarTech dongle first).
-pub fn scan() -> (Option<Found>, Vec<Seen>) {
-    let Ok(list) = nusb::list_devices().wait() else { return (None, Vec::new()) };
+/// Every USB device the computer sees, plus all recognised crash-cart adapters (StarTech first,
+/// followed by any Openterface models).
+pub fn scan_all() -> (Vec<Found>, Vec<Seen>) {
+    let Ok(list) = nusb::list_devices().wait() else { return (Vec::new(), Vec::new()) };
     let list: Vec<nusb::DeviceInfo> = list.collect();
     let ids: Vec<(u16, u16)> = list.iter().map(|d| (d.vendor_id(), d.product_id())).collect();
-    let mut found = None;
+    let mut found = Vec::new();
     let mut seen = Vec::new();
     for d in list {
         let openterface = crate::openterface::is_part(d.vendor_id(), d.product_id(), &ids);
@@ -246,15 +262,23 @@ pub fn scan() -> (Option<Found>, Vec<Seen>) {
             ours,
             same_maker,
         });
-        if dongle && found.is_none() {
-            found = Some(Found::StarTech(d));
+        if dongle {
+            found.push(Found::StarTech(d));
         }
     }
-    if found.is_none() {
-        found = crate::openterface::find(&ids).map(Found::Openterface);
+    for opf in crate::openterface::find_all(&ids) {
+        found.push(Found::Openterface(opf));
     }
     seen.sort_by_key(|s| (!s.ours, !s.same_maker, s.label.clone()));
     (found, seen)
+}
+
+/// Every USB device the computer sees, wherever it is plugged in (directly or behind any
+/// number of hubs), plus the first recognised adapter if any is among them.
+#[cfg(test)]
+pub fn scan() -> (Option<Found>, Vec<Seen>) {
+    let (found, seen) = scan_all();
+    (found.into_iter().next(), seen)
 }
 
 fn gone_kind(e: &TransferError) -> bool {

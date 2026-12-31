@@ -237,3 +237,87 @@ pub fn display_accommodations() -> (bool, bool) {
 pub fn display_accommodations() -> (bool, bool) {
     (false, false)
 }
+
+/// Opens a web URL or system settings deep link (`x-apple.systempreferences:...`) in the OS handler.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSString, NSURL};
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) {
+                let _ = NSWorkspace::sharedWorkspace().openURL(&nsurl);
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// Reads plain text from the system clipboard (used by one-click "Type Clipboard").
+pub fn clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| !s.is_empty())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let mut result = None;
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if !h.is_null() {
+                let p = GlobalLock(h) as *const u16;
+                if !p.is_null() {
+                    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                    if !s.is_empty() {
+                        result = Some(s);
+                    }
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+            result
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        for (cmd, args) in [("wl-paste", &["-n"][..]), ("xclip", &["-o", "-selection", "clipboard"][..])] {
+            if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
